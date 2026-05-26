@@ -1,0 +1,6 @@
+[ProjectGroup]
+Version=1.0
+[Project1]
+ProjectPath=RFStation-Core\RFStation-Core.PrjPcb
+[Project2]
+ProjectPath=Library\RFStation_Library.LibPkg

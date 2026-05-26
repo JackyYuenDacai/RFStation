@@ -1,0 +1,101 @@
+Protel Design System Design Rule Check
+PCB File : C:\Users\JackyYuen\GitHub\RFStation\Hardware\RFStation-Core\PCB1.PcbDoc
+Date     : 2026/5/7
+Time     : 19:15:22
+
+Processing Rule : Clearance Constraint (Gap=3.543mil) (All),(All)
+Rule Violations :0
+
+Processing Rule : Short-Circuit Constraint (Allowed=No) (All),(All)
+Rule Violations :0
+
+Processing Rule : Un-Routed Net Constraint ( (All) )
+Rule Violations :0
+
+Processing Rule : Modified Polygon (Allow modified: No), (Allow shelved: No)
+Rule Violations :0
+
+Processing Rule : Width Constraint (Min=4mil) (Max=7.8mil) (Preferred=7.61mil) (InNetClass('LPDDR4-SGE'))
+Rule Violations :0
+
+Processing Rule : Width Constraint (Min=3mil) (Max=100mil) (Preferred=10mil) (All)
+Rule Violations :0
+
+Processing Rule : Width Constraint (Min=5.19mil) (Max=6.16mil) (Preferred=6.16mil) (InNetClass('SDCARD-SIGNAL'))
+Rule Violations :0
+
+Processing Rule : Width Constraint (Min=3mil) (Max=7.8mil) (Preferred=7.61mil) (InNetClass('eMMC-SIGNAL'))
+Rule Violations :0
+
+Processing Rule : Power Plane Connect Rule(Direct Connect )(Expansion=20mil) (Conductor Width=10mil) (Air Gap=10mil) (Entries=4) (All)
+Rule Violations :0
+
+Processing Rule : Hole Size Constraint (Min=11.811mil) (Max=248.031mil) (All)
+Rule Violations :0
+
+Processing Rule : Hole To Hole Clearance (Gap=10mil) (All),(All)
+Rule Violations :0
+
+Processing Rule : Minimum Solder Mask Sliver (Gap=1.5mil) (All),(All)
+   Violation between Minimum Solder Mask Sliver Constraint: (0.08mil < 1.5mil) Between Pad LCD_CONN-21(1994.14mil,1208.075mil) on Bottom Layer And Pad LCD_CONN-22(1994.14mil,1188.185mil) on Bottom Layer [Bottom Solder] Mask Sliver [0.08mil]
+Rule Violations :1
+
+Processing Rule : Silk To Solder Mask (Clearance=0mil) (IsPad),(All)
+Rule Violations :0
+
+Processing Rule : Silk to Silk (Clearance=0mil) (All),(All)
+Rule Violations :0
+
+Processing Rule : Net Antennae (Tolerance=0mil) (All)
+Rule Violations :0
+
+Processing Rule : Matched Lengths(Tolerance=10mil) (InDifferentialPairClass('MIPI-DIFF'))
+Rule Violations :0
+
+Processing Rule : Matched Lengths(Tolerance=10mil) (InNetClass('DDR4 SA CS CK'))
+Rule Violations :0
+
+Processing Rule : Matched Lengths(Tolerance=10mil) (InNetClass('DDR4 GP 0'))
+Rule Violations :0
+
+Processing Rule : Matched Lengths(Tolerance=10mil) (InNetClass('HDMI1-SIGNAL'))
+Rule Violations :0
+
+Processing Rule : Matched Lengths(Tolerance=10mil) (InNetClass('HDMI0-SIGNAL'))
+Rule Violations :0
+
+Processing Rule : Matched Lengths(Tolerance=10mil) (InNetClass('HDMI-HOST-SIGNAL'))
+Rule Violations :0
+
+Processing Rule : Matched Lengths(Tolerance=10mil) (InNetClass('SDCARD-SIGNAL'))
+Rule Violations :0
+
+Processing Rule : Matched Lengths(Delay Tolerance=20ps) (InNetClass('WL-SDIO'))
+Rule Violations :0
+
+Processing Rule : Matched Lengths(Tolerance=5mil) (InDifferentialPairClass('All Differential Pairs'))
+   Violation between Matched Net Lengths: Between Net USB1D_N And Net USB1D_P Actual Difference against USB1D_P is: 34.234mil, Tolerance : 5mil. 
+Rule Violations :1
+
+Processing Rule : Matched Lengths(Tolerance=10mil) (InNetClass('DDR4 GP 1'))
+Rule Violations :0
+
+Processing Rule : Matched Lengths(Tolerance=10mil) (InNetClass('DDR4 GP 2'))
+Rule Violations :0
+
+Processing Rule : Matched Lengths(Tolerance=10mil) (InNetClass('DDR4 GP 3'))
+Rule Violations :0
+
+Processing Rule : Maximum Via Count Constraint (Limit=2) (InNetClass('LPDDR4-DIFF'))
+Rule Violations :0
+
+Processing Rule : Maximum Via Count Constraint (Limit=2) (InNetClass('LPDDR4-SGE'))
+Rule Violations :0
+
+Processing Rule : Height Constraint (Min=0mil) (Max=1000mil) (Prefered=500mil) (All)
+Rule Violations :0
+
+
+Violations Detected : 2
+Waived Violations : 0
+Time Elapsed        : 00:00:01

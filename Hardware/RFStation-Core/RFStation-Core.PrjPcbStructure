@@ -1,0 +1,5 @@
+Record=TopLevelDocument|FileName=ESP32P4-CORE.SchDoc|SheetNumber=1
+Record=NoMainPathDocument|SourceDocument=ESP32P4-CORE.SchDoc|FileName=POWER-REG.SchDoc|SheetNumber=2
+Record=NoMainPathDocument|SourceDocument=ESP32P4-CORE.SchDoc|FileName=RF.SchDoc|SheetNumber=5
+Record=NoMainPathDocument|SourceDocument=ESP32P4-CORE.SchDoc|FileName=SDCARD.SchDoc|SheetNumber=4
+Record=NoMainPathDocument|SourceDocument=ESP32P4-CORE.SchDoc|FileName=TFT-DISPLAY.SchDoc|SheetNumber=3
