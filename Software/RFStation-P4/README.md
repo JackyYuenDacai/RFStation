@@ -1,113 +1,111 @@
-| Supported Targets | ESP32 | ESP32-P4 | ESP32-S2 | ESP32-S3 |
-| ----------------- | ----- | -------- | -------- | -------- |
+# RFStation P4 firmware
 
-# i80 LCD LVGL porting example
+Choose **Scanner** for a standalone sweep, **Send & Recv** for a binary USB bridge, or **USB control** for the [desktop companion](../RFStation-Companion/), [Python client](tools/rfstation.py) or a serial terminal.
 
-LVGL is an open-source graphics library for creating modern GUIs. It has plenty of built-in graphical elements with low memory footprint, which is friendly for embedded GUI applications.
+**Select USB control before opening a PC session and stay there until it ends.** The desktop app, MCP server and Python tool use the reserved CDC rate of **230400 baud**. At this rate the firmware blocks both directions of the raw bridge. At other rates, typing `STATUS` in Send & Recv can transmit it as radio payload.
 
-This example can be taken as a skeleton of porting the LVGL library onto the `esp_lcd` driver layer. **Note** that, this example only focuses on the display interface, regardless of the input device driver.
+## Board and radio settings
 
-The whole porting code is located in [i80_controller_example_main.c](main/i80_controller_example_main.c), and the UI demo code is located in [lvgl_demo_ui.c](main/lvgl_demo_ui.c).
+The [board defaults](sdkconfig.defaults.esp32p4) target ESP32-P4 revision 1.x with 8 MB flash, 80 MHz HEX PSRAM, a 240 × 320 i80 display and CST816 touch. Verify the silicon revision before flashing. ESP-IDF builds for P4 revision 3.x use a different revision selection.
 
-The UI will display two images (one Espressif logo and another Espressif text), which have been converted into C arrays by the [online converting tool](https://lvgl.io/tools/imageconverter), and will be compiled directly into application binary.
+| Radio | SPI | Channel 0 | Modulation | Channel 63 |
+|---|---|---:|---|---:|
+| [R0](components/si446x/include/radio_config.h) | SPI2 | 433 MHz | OOK | 448.75 MHz |
+| [R1](components/si446x/include/radio_config1.h) | SPI3 | 915 MHz | 2FSK | 930.75 MHz |
 
-This example is constructed by [IDF component manager](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/tools/idf-component-manager.html), all the external dependency will be handled by the CMake build system automatically. In this case, it will help download the lvgl from the [ESP Component Registry](https://components.espressif.com/component/lvgl/lvgl), with the version specified in the [manifest file](main/idf_component.yml).
+Both Si4464 profiles use 10,000 symbols/s. Nominal channel frequency is the base frequency plus `channel × 250 kHz`. Channel numbers run from 0 through 63. Use a peer with matching band, modulation, channel, sync word, framing and CRC for packet tests.
 
-This example uses the [esp_timer](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/esp_timer.html) to generate the ticks needed by LVGL and uses a dedicated task to run the `lv_timer_handler()`. Since the LVGL APIs are not thread-safe, this example uses a mutex which be invoked before the call of `lv_timer_handler()` and released after it. The same mutex needs to be used in other tasks and threads around every LVGL (lv_...) related function call and code. For more porting guides, please refer to [LVGL porting doc](https://docs.lvgl.io/master/porting/index.html).
+**Before bring-up**, verify that X3 and X4 are 30 MHz. The [RF schematic](../../Hardware/RFStation-Core/RF.SchDoc) shows 30 MHz values but 40 MHz purchasing metadata. The firmware has no GPIO control of either SDN input. Check that both chips have SDN held low in operation as described in the [Si4464 datasheet, §3.3.2](https://www.silabs.com/documents/public/data-sheets/Si4464-63-61-60.pdf#page=21). See the [board pin map](../../README.md#pin-assignments-esp32-p4) for wiring.
 
-## How to use the example
+## Build and flash
 
-### Hardware Required
+Use an ESP-IDF **v5.5.4** shell with the ESP RISC-V toolchain. From this directory, the following PowerShell commands create a separate build and configuration. Choose a fresh directory for `$out` to pick up the tracked defaults while keeping an existing `sdkconfig` and build intact.
 
-* An ESP development board
-* An Intel 8080 interfaced (so called MCU interface or parallel interface) LCD (this example can use ST7789, NT35510 or ILI9341)
-* An USB cable for power supply and programming
+```powershell
+$env:IDF_TARGET = "esp32p4"
+$out = Join-Path $PWD "build/p4"
+idf.py -B "$out" -D "SDKCONFIG=$out/sdkconfig" build
+```
 
-### Hardware Connection
+The component manager resolves the versions in [dependencies.lock](dependencies.lock), including LVGL 9.2.2 and esp_tinyusb 2.1.1. The output image is `$out/RFStation-P4.bin`. To flash and monitor, substitute the board’s programming port for `COM7`.
 
-The connection between ESP Board and the LCD is as follows:
+```powershell
+idf.py -B "$out" -D "SDKCONFIG=$out/sdkconfig" -p COM7 flash monitor
+```
+
+The running application exposes **RFStation P4 CDC** on full-speed USB. This port can differ from the programming and UART log port. If reusing a previous configuration, check `CONFIG_TINYUSB_CDC_ENABLED=y`, USB Serial/JTAG disabled, and the board revision in [sdkconfig.defaults.esp32p4](sdkconfig.defaults.esp32p4).
+
+## Touchscreen operation
+
+- **Home** shows the radios that passed initialization. It discards USB input. Unavailable radios are disabled. USB control remains available for diagnostics.
+- **Scanner** sweeps one radio. Scroll below the chart to set the first and last channels. Set both to the same value to monitor one channel. Tap the dwell button to cycle through 20, 80 and 200 ms per channel. The live reading is the maximum RSSI sampled during that dwell. **Hold** keeps the highest reading for each channel across sweeps. Changing radio, range, dwell or hold clears the chart and starts a new sweep.
+- **Send & Recv** selects one radio for both directions or **RX both** with a separate TX selector. The RSSI display follows the TX radio. Both receivers use the same channel number on their respective bands. USB bytes are split into packets of up to 63 payload bytes. Incoming payloads share one untagged stream, so USB reads and writes do not preserve packet boundaries.
+- **USB control** accepts the text protocol below. Use this mode when you need packet boundaries, source radio or RSSI per packet.
+
+**Back** returns to Home, clears queued data and stops new transmissions. A frame already submitted to a radio can still finish. Changing the bridge radio or channel also clears pending USB data.
+
+## Save a scan
+
+Insert a FAT-formatted microSD card before boot. The firmware attempts a single mount at `/sdcard` without formatting the card. Enable **Log** on the Scanner screen or send `LOG 1` in USB control. The logger appends valid dwell readings to `SCAN.CSV` in the card root. Each row contains the current dwell result even when peak hold is enabled.
+
+```csv
+ms_since_boot,sweep,radio,channel,frequency_hz,rssi_dbm
+```
+
+Logging starts disabled. Turning it off stops new samples while a background task finishes queued writes. Allow time for the queue to drain before powering down. The missed count covers dropped or unconfirmed records since boot. A write failure or an existing file with a different header disables logging until reboot. The radio and USB functions remain usable without a card.
+
+## Capture from a PC
+
+For Windows, macOS and Linux, see the [Avalonia companion](../RFStation-Companion/). For scripted capture, use Python 3.9+ and pyserial. Replace `COM6` with the application's USB CDC port and close other clients first.
+
+When leaving USB control with a serial session open, the device sends `RFSTATION EXIT`. If Send & Recv shows **Reopen port**, close the PC session and reopen the port at **115200 baud** for raw data. The bridge discards queued data before resuming. Reopening at 230400 keeps the bridge blocked even after reconnecting the cable.
+
+```powershell
+python -m pip install pyserial
+python tools/rfstation.py --port COM6 status
+python tools/rfstation.py --port COM6 scan --radio 0 --first 0 --last 63 --dwell 80 --hold --sweeps 3 > sweep.csv
+python tools/rfstation.py --port COM6 rx --radio both --channel 0 --count 5 --timeout 30
+```
+
+The client waits up to three seconds for the greeting before writing. If it times out, check the selected screen, port and cable. The PC scan CSV includes both live and held RSSI. Missing measurements produce blank cells. The receive timeout is the maximum wait in seconds **between** packets. Omit `--count` and `--timeout` to listen until Ctrl+C.
+
+## USB control protocol
+
+Open the CDC port at 230400 baud with DTR asserted. Terminals at 115200 also work in USB control. Wait for `RFSTATION READY` before sending anything. The greeting repeats every 500 ms until the first command. Send uppercase ASCII commands one line at a time with CR, LF or CRLF. A line can contain up to 159 characters before its terminator. Replies use CRLF. Asynchronous scan and packet lines can appear between replies.
+
+| Command | Behavior and response |
+|---|---|
+| `HELP` | Returns a multiline command summary. |
+| `STATUS` | Returns one line with radio availability, mode, byte counters, SD state and both packet profiles. |
+| `SCAN <radio> <first> <last> <dwell_ms> <hold>` | Returns `OK` after tuning, then continuous `SCAN` records. Use one radio, an inclusive ascending range, dwell of 5–1000 ms in steps of 5 and hold `0` or `1`. |
+| `RX <radio> <channel>` | Returns `OK` after tuning, then one `RX` record per valid packet. Radio `2` selects both receivers for this command only. |
+| `TX <radio> <channel> <hex>` | Sends 1–63 bytes encoded as contiguous hex pairs. `OK TX` acknowledges submission. Wait for `SENT` or `ERR TX` before sending another packet. |
+| `PROFILE <radio> <length> <sync>` | While idle, sets the packet format and a four-digit hex sync word. Returns `OK`. |
+| `LOG <0 or 1>` | Disables or enables SD scan logging. Returns `OK` or `ERR SD`. |
+| `STOP` | Returns `OK`, stops the current scan or receive session and disables logging. Keeps the session's packet profiles. |
+
+Radio arguments are `0` or `1` unless specified otherwise. Send `STOP` before changing profiles, transmitting during a scan, or transmitting outside an active receive selection. While receiving, TX is allowed on an armed radio at its current channel. `SENT` confirms local transmission only. Verify reception separately at the peer.
+
+The default profile is `0 B42B`. Length `0` selects a one-byte payload length prefix followed by 1–63 payload bytes. Length `1` through `63` selects an exact payload size with no prefix. Both formats use hardware CRC. Supply only payload bytes to `TX`. The sync word follows register order, so `B42B` writes `B4` then `2B`. Leaving USB control, dropping DTR or unplugging USB ends the PC session and restores default profiles.
+
+### Reading the responses
+
+Example lines for each response type follow.
 
 ```text
-   ESP Board                      LCD Screen
-+-------------+              +----------------+
-|             |              |                |
-|         3V3 +------------->| VCC            |
-|             |              |                |
-|         GND +--------------+ GND            |
-|             |              |                |
-|  DATA[0..7] |<------------>| DATA[0..7]     |
-|             |              |                |
-|        PCLK +------------->| PCLK (WR)      |
-|             |              |                |
-|          CS +------------->| CS             |
-|             |              |                |
-|         D/C +------------->| D/C            |
-|             |              |                |
-|         RST +------------->| RST            |
-|             |              |                |
-|    BK_LIGHT +------------->| BCKL           |
-|             |              |                |
-|         3V3 +------------->| RD             |
-|             |              |                |
-+-------------+              +----------------+
+R0=1 R1=1 MODE=IDLE TX=0 RX=0 DROP=0 SD=1 LOG=0 MISSED=0 P0=0/B42B P1=0/B42B
+SCAN 2 0 7 -88 -73
+RX 1 7 -82 48656C6C6F
 ```
 
-> [!IMPORTANT]
-> The 8080 interface also has an **RD** pin. The RD line must be **held high** when idle. (Connect to 3V3 or use pull-up resistors)
+- `R0` and `R1` indicate successful initialization. `TX` and `RX` count completed transmit and received payload bytes. `DROP` counts discarded bytes. `SD` indicates logger availability, `LOG` indicates recording, and `MISSED` counts missed SD records. `P0` and `P1` show length and sync word.
+- `SCAN` gives the zero-based sweep, radio, channel, dwell RSSI and displayed RSSI in dBm. The final reading is the held peak when enabled. `-32768` means unavailable.
+- `RX` gives radio, channel, packet RSSI in dBm and the payload in hexadecimal.
 
+`ERR COMMAND` indicates malformed input. `ERR RADIO` indicates an unavailable radio or a tuning failure. `ERR BUSY` means a TX is pending. For `ERR STOP FIRST`, send `STOP` before changing operation. For `ERR LENGTH`, check the fixed packet length. For `ERR PROFILE`, reapply the full profile before retrying.
 
-Especially, please pay attention to the binary signal level used to turn the LCD backlight on, some LCD modules need a low level to turn it on, while others require a high level. You can change the backlight level macro `EXAMPLE_LCD_BK_LIGHT_ON_LEVEL` in [i80_controller_example_main.c](main/i80_controller_example_main.c).
+## Verification
 
-### Build and Flash
+Run `python tests/run.py` from this directory with Python and a native GCC on PATH. The six host suites exercise the radio driver, USB parser, application routing, SD and CSV handling, touchscreen callbacks and Python client. They use simulated peripherals. The UI suite also checks the real LVGL headers when managed components are present.
 
-Run `idf.py set-target <target-name>` to select one supported target that can run this example. This step will also apply the default Kconfig configurations into the `sdkconfig` file.
-
-Run `idf.py menuconfig` to open a terminal UI where you can tune specific configuration for this example in the `Example Configuration` menu.
-
-* `i80 LCD controller model`: Choose the LCD model to use by the example. If you choose `NT35510`, there will be another relevant configuration `NT35510 Data Width`, to choose the data line width for your NT35510 LCD module.
-* `Allocate color data from PSRAM`: Select this option if you want to allocate the LVGL draw buffers from PSRAM.
-* `Pixel clock frequency (Hz)`: Set the pixel clock frequency for the LCD controller.
-* `LCD image source from`: Select where to load the image resource. See [Image Resource](#image-resource) for more details.
-* `LCD GPIO Configuration`: Select the GPIO number used by this example
-
-Run `idf.py -p PORT build flash monitor` to build, flash and monitor the project. A fancy animation will show up on the LCD as expected.
-
-The first time you run `idf.py` for the example will cost extra time as the build system needs to address the component dependencies and downloads the missing components from the ESP Component Registry into `managed_components` folder.
-
-(To exit the serial monitor, type ``Ctrl-]``.)
-
-See the [Getting Started Guide](https://docs.espressif.com/projects/esp-idf/en/latest/get-started/index.html) for full steps to configure and use ESP-IDF to build projects.
-
-### Example Output
-
-```bash
-I (0) cpu_start: Starting scheduler on APP CPU.
-I (418) example: Turn off LCD backlight
-I (418) gpio: GPIO[2]| InputEn: 0| OutputEn: 1| OpenDrain: 0| Pullup: 0| Pulldown: 0| Intr:0
-I (428) example: Initialize Intel 8080 bus
-I (438) example: Install LCD driver of st7789
-I (558) example: Turn on LCD backlight
-I (558) example: Initialize LVGL library
-I (558) example: Register display driver to LVGL
-I (558) example: Install LVGL tick timer
-I (558) example: Create LVGL task
-I (558) example: Starting LVGL task
-I (638) example: Display LVGL animation
-```
-
-## Image Resource
-
-This example supports two ways of reading images
-
-* from the [SPIFFS file system](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/storage/spiffs.html). This is the suggested way we use in the example. It may take a little bit longer to load the image because of the bottleneck of the SPI flash read speed, but it will save the binary size.
-* from the embedded binary (i.e., pre-decode the image into an array and pack it together with the application firmware). By this way, you can get faster image loading speed at the cost of bloating your application binary. What's worse, if you enabled the [XIP from PSRAM](https://github.com/espressif/esp-idf/tree/master/examples/system/xip_from_psram) feature, it will increase the PSRAM usage as well.
-
-## Troubleshooting
-
-* **Garbled or random display, or different image on each boot:** If your LCD has an RD pin with no internal pull-up, it must be held high. You can directly connect RD to the 3V3 or use a pull-up resistor.
-
-* Can't get a stable UI when `EXAMPLE_LCD_I80_COLOR_IN_PSRAM` is enabled.
-
-   This is because of the limited PSRAM bandwidth, compared to the internal SRAM. You can either decrease the PCLK clock `EXAMPLE_LCD_PIXEL_CLOCK_HZ` from the menuconfig or increase the PSRAM working frequency `SPIRAM_SPEED` from the KConfig (e.g. **Component-config** -> **ESP PSRAM** -> **PSRAM config** -> **Set PSRAM clock speed**) or decrease the FPS in LVGL configuration. In addition, enabling `SPIRAM_XIP_FROM_PSRAM` can help increase the PCLK frequency when the Frame Buffer is allocated from the PSRAM.
-
-For any technical queries, please open an [issue](https://github.com/espressif/esp-idf/issues) on GitHub. We will get back to you soon.
+A successful build and host run leave physical checks for the board. Verify both radios on Home, touch navigation, USB enumeration and reconnect, a logged sweep on a real card, and packet exchange against a matching peer on each band. Check short and 63-byte payloads in both directions and confirm that returning Home prevents new USB-triggered transmissions.

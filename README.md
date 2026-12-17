@@ -8,14 +8,14 @@ A dual-radio RF handheld station built on the ESP32-P4, featuring a 2" touchscre
 
 ## Features
 
-- **ESP32-P4** — main processor with HEX-mode PSRAM at 200 MHz
-- **Dual Si446x radios** — two independent sub-GHz transceivers on SPI2 and SPI3
+- **ESP32-P4** — revision 1.x build with HEX-mode PSRAM at 80 MHz
+- **Dual Si4464 radios** — R0 at 433 MHz OOK and R1 at 915 MHz 2FSK, with 64 channels per band
 - **2.00" TFT display** — 240×320, Intel i80 (8-bit parallel), ST7789 / ILI9341 / NT35510 controller
 - **CST816 capacitive touch** — I²C touch controller
-- **SD card** — SPIFFS/FAT storage
-- **USB CDC** — TinyUSB ACM device for host data passthrough
+- **microSD** — FAT mount at boot and optional CSV scan logging
+- **USB CDC** — raw data bridge or interactive instrument commands
 - **3D-printed enclosure** — SolidWorks shell design included
-- **LVGL GUI** — three operational screens: Home, RSSI Scanner, and Send/Receive
+- **LVGL GUI** — Home, Scanner, Send & Recv, and USB control
 
 ---
 
@@ -28,6 +28,7 @@ RFStation/
 │   ├── Library/            # Shared schematic & footprint libraries
 │   └── Solid/              # SolidWorks 3D enclosure files
 └── Software/
+    ├── RFStation-Companion/ # Avalonia desktop app, serial library & MCP server
     └── RFStation-P4/       # ESP-IDF firmware
         ├── main/           # Application entry point & LVGL UI
         ├── components/
@@ -87,19 +88,34 @@ RFStation/
 
 | Signal | GPIO |
 |--------|------|
-| MOSI | 15 |
-| MISO | 17 |
+| MOSI | 17 |
+| MISO | 15 |
 | SCLK | 16 |
 | CS | 14 |
 | nIRQ | 18 |
+
+#### microSD (SDMMC slot 0)
+
+| Signal | GPIO |
+|--------|------|
+| D0–D3 | 39, 40, 41, 42 |
+| CLK | 43 |
+| CMD | 44 |
+| Card detect | 45 |
 
 ---
 
 ## Software
 
-### Requirements
+### Desktop and AI clients
 
-- [ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/latest/) v5.x
+Use the [desktop companion](Software/RFStation-Companion/README.md) on Windows, macOS or Linux to plot signal strength, export packets and adjust radio profiles. For AI clients, the [local MCP server](Software/RFStation-Companion/RFStation.Mcp/README.md) provides USB tools over standard input and output. AI transmission is disabled by default.
+
+Select **USB control** on the station before connecting. Only one client can use the port at a time.
+
+### Firmware requirements
+
+- [ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/v5.5.4/esp32p4/) v5.5.4
 - Target: `esp32p4`
 
 ### Build & Flash
@@ -113,22 +129,27 @@ idf.py flash monitor
 
 The build system uses the [IDF Component Manager](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/tools/idf-component-manager.html) — external dependencies (LVGL, etc.) are fetched automatically.
 
+See the [firmware guide](Software/RFStation-P4/README.md) for board revisions, packet settings, the serial protocol and the Python capture tool. Run the host tests from the firmware directory with `python tests/run.py`.
+
 ### UI Modes
 
 | Mode | Description |
 |------|-------------|
-| **Home** | Status overview |
-| **Scanner** | Real-time RSSI chart across channels; select which radio to scan with |
-| **Send/Recv** | Transmit/receive on a selected channel with RSSI bar; USB CDC data passthrough |
+| **Home** | Radio availability and mode selection. USB input is discarded. |
+| **Scanner** | Adjustable channel range and dwell, peak hold and optional CSV logging |
+| **Send & Recv** | Raw USB bridge. Receive on one or both radios and select the transmitter. |
+| **USB control** | Text commands for scans, tagged packets, test frames and per-radio packet settings |
 
 ### Key Components
 
 | Component | Location | Notes |
 |-----------|----------|-------|
-| Si446x driver | `components/si446x/` | Polling mode; IRQ-driven mode not yet fully validated |
+| Si446x driver | `components/si446x/` | Polling, per-radio profiles and packet validation |
 | CST816 driver | `components/cst816/` | I²C capacitive touch |
 | LVGL UI | `main/lvgl_demo_ui.c` | FreeRTOS task with mutex-protected rendering |
-| Radio logic | `main/i80_controller_example_main.c` | Dual-radio init, scan/send/recv tasks |
+| Radio logic | `main/radio_app.c` | Radio selection, scanning, packet service and USB routing |
+| Data logging | `main/sd_storage.c`, `main/scan_log.c` | FAT mount and queued CSV writes |
+| PC interface | `main/usb_console.c`, `tools/rfstation.py` | Text protocol and command-line capture |
 
 ---
 

@@ -1,389 +1,73 @@
-# Si446x 组件使用说明
+# RFStation 的 Si4464 驱动
 
-## 概述
+该组件从 Zak Kemble 的 Si446x 库移植到 ESP-IDF，RFStation 使用两颗 Si4464-B1B。每颗芯片有独立的 SPI 设备、互斥锁、配置和回调。应用在任务上下文轮询芯片，无需 GPIO 中断。
 
-这个组件是把 Zak Kemble 的 Si4463/Si446x 库移植到 ESP-IDF 后得到的版本，并已经在本项目的 ESP32-P4 板子上完成基础连通性验证。
+## 板级配置
 
-当前项目里已经验证通过的内容：
+| 参数 | R0 | R1 |
+|---|---|---|
+| SPI 主机 | SPI2_HOST | SPI3_HOST |
+| MOSI → SDI | GPIO10 | GPIO17 |
+| MISO ← SDO | GPIO8 | GPIO15 |
+| SCLK / CS / nIRQ | 9 / 7 / 11 | 16 / 14 / 18 |
+| 配置表 | [radio_config.h](include/radio_config.h) | [radio_config1.h](include/radio_config1.h) |
+| 信道 0 / 调制 | 433 MHz / OOK | 915 MHz / 2FSK |
 
-- SPI 通信正常
-- 能读取芯片信息
-- 能读取芯片温度和电池电压 ADC
-- 能和 LCD/LVGL 工程共存运行
+两份配置均使用 30 MHz 晶振、10 ksym/s 和 250 kHz 信道间隔。相同信道号对应不同频率。做收发测试时，应在对端选择相同的频段、调制、信道、同步字和包格式。
 
-当前项目里还没有完整验证的内容：
+板上 SDN 未接到 MCU，配置填 `-1`。请确认实物的 SDN 在正常工作时为低电平，且 X3、X4 实装为 30 MHz。原理图中这两颗晶振的采购字段与标注值有冲突。详见 [Si4464 数据手册第 3.3.2 节及第 9 节](https://www.silabs.com/documents/public/data-sheets/Si4464-63-61-60.pdf)。
 
-- 实际空口发包/收包链路
-- IRQ 中断驱动模式
-- 多任务并发访问 radio 的完整封装
+无线电使用手动片选和 4 MHz SPI。驱动保留 `SPI_DMA_DISABLED`，避免早期调试中无线电 SPI DMA 和 LCD DMA 同时工作时出现的显示问题。
 
-当前实现默认工作在轮询模式，不依赖 NIRQ 中断。
+## 初始化和错误处理
 
-## 目录结构
-
-- `components/si446x/si446x.c`：驱动实现
-- `components/si446x/include/si446x.h`：公开 API
-- `components/si446x/include/si446x_config.h`：硬件配置结构和编译期选项
-- `components/si446x/include/radio_config.h`：上电配置表
-
-## 本项目中的接线
-
-本项目当前在 `main/i80_controller_example_main.c` 中使用如下引脚：
-
-| 信号 | GPIO | 说明 |
-|------|------|------|
-| MOSI | 10 | 主控发到 Si446x |
-| MISO | 8 | Si446x 回到主控 |
-| SCLK | 9 | SPI 时钟 |
-| CS   | 7 | 片选 |
-| SDN  | -1 | 未连接 |
-| IRQ  | 11 | 当前未实际启用中断，使用轮询 |
-
-注意：代码注释里保留了板级信号名映射，实际以 GPIO 编号为准。
-
-## 依赖与构建
-
-组件在 `components/si446x/CMakeLists.txt` 中声明了：
-
-- `REQUIRES driver`
-- `PRIV_REQUIRES esp_rom`
-
-主程序如果要使用，需要在自己的 `idf_component_register` 里加上 `si446x`。
-
-例如当前项目的 `main/CMakeLists.txt`：
-
-```cmake
-idf_component_register(
-    SRCS "i80_controller_example_main.c" "lvgl_demo_ui.c"
-    INCLUDE_DIRS "."
-    PRIV_REQUIRES esp_lcd spiffs esp_psram si446x cst816
-)
-```
-
-## 为什么这里强制禁用 SPI DMA
-
-本项目里 LCD 使用了 I80 总线和 DMA，Si446x 初期联调时如果 SPI 也启用 DMA，会导致 LCD 显示异常甚至黑屏。
-
-因此驱动初始化里使用了：
-
-```c
-spi_bus_initialize(config->spi_host, &buscfg, SPI_DMA_DISABLED);
-```
-
-如果后续你要重构总线共享策略，可以重新评估这个限制；在当前工程里不要随意改成 `SPI_DMA_CH_AUTO`。
-
-## 快速开始
-
-### 1. 包含头文件
+`Si446x_init(&config)` 返回句柄。驱动检查启动表边界、SPI、CTS、芯片型号（`0x4464`）和芯片错误状态。初始化失败会释放本次申请的资源并返回 `NULL`。R1 的配置示例如下。
 
 ```c
 #include "si446x.h"
-```
+#include "radio_config1.h"
 
-### 2. 构造硬件配置
+static const uint8_t radio1_profile[] = RADIO_CONFIGURATION_DATA_ARRAY_1;
 
-```c
-si446x_config_t radio_cfg = {
-    .spi_host = SPI2_HOST,
-    .pin_mosi = 10,
-    .pin_miso = 8,
-    .pin_sclk = 9,
-    .pin_cs = 7,
-    .pin_sdn = -1,
-    .pin_irq = 11,
-    .spi_clock_speed_hz = 4000000,
-};
-```
-
-参数说明：
-
-- `spi_host`：建议用 `SPI2_HOST` 或未被其他设备占满的 SPI host
-- `pin_sdn`：如果没有接 Si446x 的 SDN，可填 `-1`
-- `pin_irq`：当前即便填写了 GPIO，默认也仍然是轮询模式；要真正走中断还需要补齐中断接入逻辑
-- `spi_clock_speed_hz`：Si446x 最大 SPI 时钟 10MHz，当前项目实测使用 4MHz
-
-### 3. 初始化
-
-```c
-esp_err_t ret = Si446x_init(&radio_cfg);
-if (ret != ESP_OK) {
-    ESP_LOGE(TAG, "Si446x init failed: %s", esp_err_to_name(ret));
-    return;
-}
-```
-
-初始化过程中驱动会做这些事：
-
-- 配置 CS、SDN、IRQ GPIO
-- 初始化 SPI 总线和 SPI 设备
-- 复位芯片
-- 等待芯片启动
-- 做基础 SPI 连通性测试
-- 下发 `radio_config.h` 里的启动配置
-- 读取并清理一次中断状态
-- 让芯片进入 sleep/idle 的初始状态
-
-## 本项目中的最小验证代码
-
-当前主程序里的验证方式是初始化成功后直接读取基本信息：
-
-```c
-si446x_info_t info;
-Si446x_getInfo(&info);
-ESP_LOGI(TAG, "Si446x Part: 0x%04X  Rev: %d  ROM: %d", info.part, info.chipRev, info.romId);
-ESP_LOGI(TAG, "Si446x Func: %d  Patch: 0x%04X", info.func, info.patch);
-
-si446x_state_t state = Si446x_getState();
-ESP_LOGI(TAG, "Si446x State: %d", state);
-
-float temp = Si446x_adc_temperature();
-ESP_LOGI(TAG, "Si446x Temp: %.1f C", temp);
-
-uint16_t batt = Si446x_adc_battery();
-ESP_LOGI(TAG, "Si446x Batt: %d mV", batt);
-```
-
-如果日志类似下面这样，说明基础驱动已经工作：
-
-```text
-Si446x Part: 0x4464
-Si446x Temp: 31.6 C
-Si446x Batt: 3110 mV
-```
-
-## 公开 API 说明
-
-### 基础信息
-
-- `esp_err_t Si446x_init(const si446x_config_t *config)`：初始化驱动和芯片
-- `void Si446x_getInfo(si446x_info_t *info)`：读取芯片型号、补丁版本、ROM 信息
-- `si446x_state_t Si446x_getState(void)`：读取当前 radio 状态
-
-### 模拟量与状态
-
-- `int16_t Si446x_getRSSI(void)`：读取当前 RSSI，通常需要 radio 在 RX 状态
-- `uint16_t Si446x_adc_battery(void)`：读取供电电压，单位 mV
-- `float Si446x_adc_temperature(void)`：读取芯片内部温度
-- `uint16_t Si446x_adc_gpio(uint8_t pin)`：读取指定 GPIO 的 ADC 值
-
-### 发射与接收
-
-- `uint8_t Si446x_TX(void *packet, uint8_t len, uint8_t channel, si446x_state_t onTxFinish)`：发包
-- `void Si446x_RX(uint8_t channel)`：进入接收模式
-- `void Si446x_read(void *buff, uint8_t len)`：从 RX FIFO 读数据
-
-### 其它功能
-
-- `void Si446x_setTxPower(uint8_t pwr)`：设置发射功率，范围 0 到 127
-- `void Si446x_setLowBatt(uint16_t voltage)`：设置低电压门限
-- `void Si446x_setupWUT(uint8_t r, uint16_t m, uint8_t ldc, uint8_t config)`：设置唤醒定时器
-- `void Si446x_disableWUT(void)`：关闭唤醒定时器
-- `uint8_t Si446x_sleep(void)`：进入睡眠模式
-- `void Si446x_setupCallback(uint16_t callbacks, uint8_t state)`：开关部分回调源
-- `void Si446x_SERVICE(void)`：轮询处理 radio 事件
-- `void Si446x_writeGPIO(si446x_gpio_t pin, uint8_t value)`：配置 Si446x 的 GPIO/NIRQ/SDO 引脚功能
-- `uint8_t Si446x_readGPIO(void)`：读取 GPIO 电平状态
-- `uint8_t Si446x_dump(void *buff, uint8_t group)`：导出属性组内容
-
-## 发送流程
-
-当前工程已经带了一个最小 TX 示例，位置在 `main/i80_controller_example_main.c`。它做了两件事：
-
-- 启动一个周期性调用 `Si446x_SERVICE()` 的任务
-- 初始化完成后立即发送一个形如 `P4-TX-0` 的测试包
-
-如果你只想快速验证本地发包链路，这个示例已经够用。
-
-最简单的发送用法：
-
-```c
-char payload[32];
-int payload_len = snprintf(payload, sizeof(payload), "P4-TX-%lu", (unsigned long)counter++);
-
-if (payload_len >= (int)sizeof(payload)) {
-    payload_len = sizeof(payload) - 1;
-}
-
-if (Si446x_TX(payload, payload_len, 0, SI446X_STATE_READY)) {
-    ESP_LOGI(TAG, "TX started");
-} else {
-    ESP_LOGW(TAG, "Radio is busy");
-}
-```
-
-说明：
-
-- 第 3 个参数 `channel` 是射频信道号，不是 GPIO
-- 第 4 个参数 `onTxFinish` 决定发完之后切到什么状态
-- 如果你希望发完立即回到接收，可传 `SI446X_STATE_RX`
-- 如果函数返回 `0`，通常表示当前还在发送状态，不能重复发
-
-如果你想收到发送完成事件，需要同时周期性调用：
-
-```c
-while (1) {
-    Si446x_SERVICE();
-    vTaskDelay(pdMS_TO_TICKS(10));
-}
-```
-
-然后在应用层覆盖 weak 回调：
-
-```c
-void SI446X_CB_SENT(void)
+si446x_handle_t init_radio1(void)
 {
-    ESP_LOGI(TAG, "Si446x TX complete");
+    const si446x_config_t config = {
+        .spi_host = SPI3_HOST,
+        .pin_mosi = 17, .pin_miso = 15, .pin_sclk = 16,
+        .pin_cs = 14, .pin_sdn = -1, .pin_irq = 18,
+        .spi_clock_speed_hz = 4000000,
+        .rf_config = radio1_profile,
+        .rf_config_size = sizeof(radio1_profile),
+    };
+    return Si446x_init(&config);
 }
 ```
 
-## 接收流程
+R0 使用默认配置表，`rf_config` 和 `rf_config_size` 均可省略。自定义表需要提供包含末尾零字节在内的完整长度。初始化前在 `si446x_config_t` 中注册所需的回调和 `user_data`。停止所有访问后再调用 `Si446x_deinit(dev)`。
 
-当前驱动默认更适合下面这种轮询/回调混合模式：
+## 收发流程
 
-### 1. 先进入接收
+1. 在任务内用 `Si446x_RX(dev, channel)` 启动单包接收，并定期调用 `Si446x_SERVICE(dev)`。建议轮询间隔 5 至 10 ms。两者成功时返回 1，失败时返回 0。
+2. 在 `cb_rxcomplete` 中用 `Si446x_read(dev, buffer, length)` 读取有效载荷，检查返回值后再交给上层。回调中的 RSSI 在同步字检测时锁存。CRC 错误、长度非法或同步后 250 ms 未收到完整包会触发 `cb_rxinvalid`。如需持续接收，每次处理完有效包或无效包后都要重新调用 `Si446x_RX`。
+3. `Si446x_TX(dev, data, len, channel, SI446X_STATE_RX)` 返回 1 表示已提交。芯片发送完成后自动回到 RX。收到 `PACKET_SENT` 并经 `Si446x_SERVICE` 处理后，驱动调用 `cb_sent`。这个事件能确认本机完成发送，无法确认对端收到数据。
+4. 在发送完成前，驱动拒绝重复发送、重新启动接收、进入休眠和修改包格式。发送超过 250 ms 未完成、SPI 通信失败或发生芯片错误时，`Si446x_SERVICE` 返回 0。应用应结束本次等待，检查设备并根据当前模式恢复接收。
 
-```c
-Si446x_RX(0);
-```
+回调在调用方任务内同步执行，设备锁可递归获取。回调中可以读 FIFO 和重新启动接收。避免在回调内等待其他任务或阻塞写 USB。扫描时用 `Si446x_getRSSI(dev)` 获取当前 RSSI，丢弃错误值 `SI446X_RSSI_INVALID`。
 
-### 2. 周期性调用服务函数
+## 包格式
 
-```c
-while (1) {
-    Si446x_SERVICE();
-    vTaskDelay(pdMS_TO_TICKS(10));
-}
-```
+`Si446x_setPacketProfile(dev, fixed_len, sync_word)` 会停止当前接收并清空 FIFO。返回 1 后按需重新调用 `Si446x_RX`。如果写入配置时发生错误，应重新应用整份配置，驱动会阻止使用部分写入的配置收发。
 
-### 3. 在回调里读取数据
+| 参数 | 传输格式 |
+|---|---|
+| `fixed_len = 0`（默认） | 一字节长度 + 1 至 63 字节载荷 + 硬件 CRC。长度只计算载荷。 |
+| `fixed_len = 1..63` | 固定字节数的载荷 + 硬件 CRC。没有长度前缀，发送长度必须匹配。 |
+| `sync_word = SI446X_DEFAULT_SYNC_WORD` | 默认 `0xB42B`，按寄存器顺序依次写入 `B4` 和 `2B`。每个同步字节的最低有效位先发送。 |
 
-组件提供了 weak 回调，应用层可以直接重载：
+收发各有 64 字节 FIFO。可变长度包保留长度前缀，因此两种模式都使用 `SI446X_MAX_PACKET_LEN = 63` 的接口上限。TX 和 RX 分别设置字段长度，发送短包不会缩小接收上限。重新生成 WDS 表时，请保留两份表中的包字段、CRC、同步锁存、FRR 和中断设置。可参考 [AN626](https://www.silabs.com/documents/public/application-notes/AN626.pdf) 和 [B1B 芯片勘误](https://www.silabs.com/documents/public/errata/Si4x6xB1B-Si4438B1CErrata.pdf)。
 
-```c
-void SI446X_CB_RXCOMPLETE(uint8_t length, int16_t rssi)
-{
-    uint8_t buffer[128];
-    if (length > sizeof(buffer)) {
-        length = sizeof(buffer);
-    }
+## 验证
 
-    Si446x_read(buffer, length);
-    ESP_LOGI(TAG, "RX complete, len=%u rssi=%d", length, rssi);
+从 `Software/RFStation-P4` 目录运行 `python tests/driver/run.py`。脚本用主机 GCC 编译实际驱动，并在模拟 SPI 外设上检查双配置表、各种载荷长度、收发回调、格式切换和故障恢复。
 
-    Si446x_RX(0);
-}
-
-void SI446X_CB_RXINVALID(int16_t rssi)
-{
-    ESP_LOGW(TAG, "RX invalid, rssi=%d", rssi);
-    Si446x_RX(0);
-}
-```
-
-这里有一个关键点：
-
-- `SI446X_CB_RXCOMPLETE()` 只告诉你收到的长度和 RSSI
-- 实际 payload 需要你自己再调用 `Si446x_read()` 从 FIFO 读出来
-
-## 回调机制
-
-这些回调在驱动里都是 weak symbol，应用层定义同名函数即可覆盖：
-
-- `SI446X_CB_CMDTIMEOUT()`
-- `SI446X_CB_RXBEGIN(int16_t rssi)`
-- `SI446X_CB_RXCOMPLETE(uint8_t length, int16_t rssi)`
-- `SI446X_CB_RXINVALID(int16_t rssi)`
-- `SI446X_CB_SENT()`
-- `SI446X_CB_WUT()`
-- `SI446X_CB_LOWBATT()`
-
-如果要启用部分事件通知，可调用：
-
-```c
-Si446x_setupCallback(SI446X_CBS_RXBEGIN | SI446X_CBS_SENT, 1);
-```
-
-但要注意：当前项目默认 `SI446X_INTERRUPTS` 为 `0`，所以实际建议仍然通过周期性调用 `Si446x_SERVICE()` 来驱动事件处理。
-
-## 推荐的最小任务模型
-
-在 ESP-IDF 工程里，建议单独放一个 radio task：
-
-1. 启动时调用 `Si446x_init()`
-2. 根据角色调用一次 `Si446x_RX(channel)` 或准备 TX
-3. 任务循环中周期性调用 `Si446x_SERVICE()`
-4. 在回调里处理收包、重进 RX、统计 RSSI、唤醒上层逻辑
-
-不建议多个任务直接同时操作 Si446x。
-
-## 已知限制
-
-### 1. 当前项目主要验证的是“芯片可通信”
-
-目前已经确认：
-
-- 芯片识别正常
-- ADC 读数正常
-- 与 LCD 共存正常
-
-但空口参数是否完全匹配你的模块、天线、频点和带宽，仍取决于 `radio_config.h` 的内容。
-
-### 2. 轮询模式优先
-
-虽然配置结构里有 `pin_irq`，但当前项目默认编译配置是：
-
-```c
-#define SI446X_INTERRUPTS 0
-```
-
-这意味着你应优先使用 `Si446x_SERVICE()` 轮询处理事件，而不是假设中断链路已经完整可用。
-
-### 3. 驱动里保留了联调用诊断日志
-
-初始化时会打印一些 SPI 诊断信息，例如：
-
-- `Testing SPI connectivity...`
-- `SPI raw test: ...`
-- `SPI CTS response: ...`
-- `MISO level: ...`
-
-这些日志对 bring-up 很有价值，但在量产前通常应适当收敛。
-
-### 4. `radio_config.h` 决定无线参数
-
-频率、调制、包格式、前导码、同步字等都来自 `radio_config.h`。如果你换了调制参数，最稳妥的办法是重新从 Silicon Labs 的配置工具生成配置表，再替换当前头文件中的数组。
-
-## 常见问题
-
-### 初始化失败
-
-优先检查：
-
-- MOSI/MISO/SCLK/CS 是否接对
-- SPI 模式是否为 mode 0
-- `spi_clock_speed_hz` 是否过高
-- 模块供电是否稳定
-- `radio_config.h` 是否与模块型号匹配
-
-### LCD 黑屏或花屏
-
-在这个项目里，首先检查是否误把 Si446x SPI 改回了 DMA 模式。当前工程必须保持 `SPI_DMA_DISABLED`。
-
-### 能读到芯片信息，但收不到包
-
-通常优先排查：
-
-- 两端 `radio_config.h` 是否一致
-- 信道号是否一致
-- 天线和频段是否正确
-- 发送后是否重新进入 RX
-- 是否在主循环中持续调用了 `Si446x_SERVICE()`
-
-## 建议的下一步
-
-如果你准备把它从“探测可用”推进到“业务可用”，建议按这个顺序继续：
-
-1. 写一个最小 TX/RX 对测示例
-2. 把 `SI446X_CB_RXCOMPLETE()` 和 `SI446X_CB_SENT()` 接到你自己的应用层队列
-3. 为 `radio_config.h` 明确记录频点、速率、同步字和包格式来源
-4. 视需要清理初始化阶段的 SPI 诊断日志
+此前板上联调已确认基本 SPI 通信、芯片信息、ADC 读数和 LCD 共存。新包格式、无线收发和多任务时序仍需使用实物验证。

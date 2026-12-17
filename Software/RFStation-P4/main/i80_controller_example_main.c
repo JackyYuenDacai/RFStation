@@ -5,6 +5,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <limits.h>
 #include <string.h>
 #include <sys/lock.h>
@@ -25,11 +26,9 @@
 #include "tinyusb.h"
 #include "tinyusb_cdc_acm.h"
 #include "tinyusb_default_config.h"
-#include "si446x.h"
-#include "radio_config1.h"    // Radio1 WDS-generated config
-
-/* Radio1 configuration data array (from WDS radio_config1.h) */
-static const uint8_t s_radio1_config[] = RADIO_CONFIGURATION_DATA_ARRAY_1;
+#include "radio_app.h"
+#include "sd_storage.h"
+#include "scan_log.h"
 #include "cst816.h"
 
 static const char *TAG = "example";
@@ -43,22 +42,6 @@ static const char *TAG = "example";
 #define EXAMPLE_LCD_BK_LIGHT_OFF_LEVEL !EXAMPLE_LCD_BK_LIGHT_ON_LEVEL
 #define EXAMPLE_PIN_NUM_RD             31  // LCD RD pin, directly active high to disable read
 
-// Si446x Radio0 SPI pin configuration (SPI2_HOST)
-#define SI446X_PIN_MOSI     10   // SPI_D  -> GPIO10
-#define SI446X_PIN_MISO     8    // SPI_Q  -> GPIO8
-#define SI446X_PIN_SCLK     9    // SPI_CK -> GPIO9
-#define SI446X_PIN_CS       7    // SPI_CS -> GPIO7
-#define SI446X_PIN_SDN      (-1) // SDN not connected
-#define SI446X_PIN_IRQ      11   // nIRQ   -> GPIO11
-
-// Si446x Radio1 SPI pin configuration (SPI3_HOST)
-// Physical header: HOLD=13, CS=14, D=15, CK=16, Q=17, WP=18
-#define SI446X1_PIN_MOSI    17   // D      -> GPIO15
-#define SI446X1_PIN_MISO    15   // Q      -> GPIO17
-#define SI446X1_PIN_SCLK    16   // CK     -> GPIO16
-#define SI446X1_PIN_CS      14   // CS     -> GPIO14
-#define SI446X1_PIN_SDN     (-1) // SDN not connected
-#define SI446X1_PIN_IRQ     18   // HOLD   -> GPIO13 (nIRQ)
 // CST816 touch pin configuration
 #define CST816_PIN_SDA      51
 #define CST816_PIN_SCL      50
@@ -110,62 +93,22 @@ static const char *TAG = "example";
 #define EXAMPLE_LVGL_TASK_PRIORITY     2
 #define EXAMPLE_LVGL_DRAW_BUF_LINES    100
 
-#define EXAMPLE_SI446X_TX_CHANNEL      0
-#define EXAMPLE_SI446X_SERVICE_PERIOD_MS 10
-#define EXAMPLE_SI446X_SERVICE_TASK_STACK_SIZE (4 * 1024)
-#define EXAMPLE_SI446X_SERVICE_TASK_PRIORITY   3
-#define EXAMPLE_SI446X_RADIO_TASK_STACK_SIZE   (6 * 1024)
-#define EXAMPLE_SI446X_RADIO_TASK_PRIORITY     4
-#define EXAMPLE_SEND_RECV_RSSI_PERIOD_MS       120
-#define EXAMPLE_USB_CDC_RX_BUF_SIZE            128
 #define EXAMPLE_USB_DESC_LEN                   (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN)
 #define EXAMPLE_USB_CDC_ITF                    0
 #define EXAMPLE_USB_CDC_EP_NOTIF               0x81
 #define EXAMPLE_USB_CDC_EP_OUT                 0x02
 #define EXAMPLE_USB_CDC_EP_IN                  0x82
 
-#define EXAMPLE_SCANNER_MIN_CHANNEL    0
-#define EXAMPLE_SCANNER_MAX_CHANNEL    63
-#define EXAMPLE_SCANNER_CHANNEL_COUNT  (EXAMPLE_SCANNER_MAX_CHANNEL - EXAMPLE_SCANNER_MIN_CHANNEL + 1)
-#define EXAMPLE_SCANNER_SAMPLE_INTERVAL_MS 5
-#define EXAMPLE_SCANNER_DWELL_TIME_MS  80
-
 #define EXAMPLE_DMA_BURST_SIZE         64 // 16, 32, 64. Higher burst size can improve the performance when the DMA buffer comes from PSRAM
 
 // LVGL library is not thread-safe, this example will call LVGL APIs from different tasks, so use a mutex to protect it
 static _lock_t lvgl_api_lock;
 
-typedef enum {
-    EXAMPLE_RADIO_UI_MODE_SCANNER = 0,
-    EXAMPLE_RADIO_UI_MODE_SEND_RECV,
-} example_radio_ui_mode_t;
+void radio_app_ui_lock(void)   { _lock_acquire(&lvgl_api_lock); }
+void radio_app_ui_unlock(void) { _lock_release(&lvgl_api_lock); }
 
 extern void example_lvgl_demo_ui(lv_disp_t *disp);
-extern void example_lvgl_radio_scanner_update(const int16_t *values, uint16_t count,
-                                              uint16_t active_channel, int16_t active_rssi,
-                                              uint32_t sweep_count);
-extern void example_lvgl_send_recv_update(uint16_t channel, int16_t rssi,
-                                          uint32_t tx_bytes, uint32_t rx_bytes,
-                                          bool usb_ok);
-
-// CST816 touch handle (global for LVGL callback)
 static cst816_handle_t s_touch_handle;
-
-// Si446x radio handles (radio0 = primary, radio1 = diversity)
-static si446x_handle_t s_radio0;
-static si446x_handle_t s_radio1;
-static volatile example_radio_ui_mode_t s_radio_ui_mode = EXAMPLE_RADIO_UI_MODE_SCANNER;
-static volatile uint8_t s_scanner_channel = EXAMPLE_SCANNER_MIN_CHANNEL;
-static int16_t s_scanner_rssi[EXAMPLE_SCANNER_CHANNEL_COUNT];
-static volatile uint8_t s_send_recv_channel = EXAMPLE_SI446X_TX_CHANNEL;
-static volatile int16_t s_send_recv_rssi = -130;
-static volatile uint32_t s_send_recv_tx_bytes;
-static volatile uint32_t s_send_recv_rx_bytes;
-static volatile bool s_usb_cdc_ready;
-
-/* Radio selection: 0=Radio0, 1=Radio1 (scanner/send_recv); 2=Diversity (send_recv only) */
-static volatile uint8_t s_scanner_radio_sel   = 0;
-static volatile uint8_t s_send_recv_radio_sel = 0;
 
 static const tusb_desc_device_t s_usb_device_descriptor = {
     .bLength = sizeof(tusb_desc_device_t),
@@ -198,8 +141,17 @@ static const char *s_usb_string_descriptors[] = {
     "RF CDC",
 };
 
-static void example_usb_cdc_rx_callback(int itf, cdcacm_event_t *event);
-static void example_usb_event_callback(tinyusb_event_t *event, void *arg);
+static void example_usb_line_state(int itf, cdcacm_event_t *event)
+{
+    (void)itf;
+    radio_app_usb_dtr(event->line_state_changed_data.dtr);
+}
+
+static void example_usb_line_coding(int itf, cdcacm_event_t *event)
+{
+    (void)itf;
+    radio_app_usb_baud(event->line_coding_changed_data.p_line_coding->bit_rate);
+}
 
 static void example_usb_event_callback(tinyusb_event_t *event, void *arg)
 {
@@ -214,6 +166,7 @@ static void example_usb_event_callback(tinyusb_event_t *event, void *arg)
         ESP_LOGI(TAG, "USB attached by host on rhport %u", event->rhport);
         break;
     case TINYUSB_EVENT_DETACHED:
+        radio_app_usb_disconnected();
         ESP_LOGW(TAG, "USB detached from host on rhport %u", event->rhport);
         break;
     default:
@@ -239,7 +192,13 @@ static void example_lvgl_flush_cb(lv_display_t *display, const lv_area_t *area, 
     // because LCD is big-endian, we need to swap the RGB bytes order
     lv_draw_sw_rgb565_swap(color_map, (offsetx2 + 1 - offsetx1) * (offsety2 + 1 - offsety1));
     // copy a buffer's content to a specific area of the display
-    esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
+    esp_err_t err = esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1,
+                                              offsetx2 + 1, offsety2 + 1, color_map);
+    if (err != ESP_OK) {
+        // A failed submission never receives an asynchronous flush callback.
+        lv_display_flush_ready(display);
+        ESP_LOGW(TAG, "LCD queue failed: %s", esp_err_to_name(err));
+    }
 }
 
 static void example_lvgl_touch_cb(lv_indev_t *indev, lv_indev_data_t *data)
@@ -260,41 +219,6 @@ static void example_increase_lvgl_tick(void *arg)
     lv_tick_inc(EXAMPLE_LVGL_TICK_PERIOD_MS);
 }
 
-static void example_si446x_service_task(void *arg)
-{
-    while (1) {
-        if (s_radio0) Si446x_SERVICE(s_radio0);
-        if (s_radio1) Si446x_SERVICE(s_radio1);
-        vTaskDelay(pdMS_TO_TICKS(EXAMPLE_SI446X_SERVICE_PERIOD_MS));
-    }
-}
-
-static void example_scanner_push_ui_update(uint16_t active_channel, int16_t active_rssi, uint32_t sweep_count)
-{
-    _lock_acquire(&lvgl_api_lock);
-    example_lvgl_radio_scanner_update(s_scanner_rssi, EXAMPLE_SCANNER_CHANNEL_COUNT,
-                                      active_channel, active_rssi, sweep_count);
-    _lock_release(&lvgl_api_lock);
-}
-
-static void example_send_recv_push_ui_update(uint16_t channel, int16_t rssi)
-{
-    _lock_acquire(&lvgl_api_lock);
-    example_lvgl_send_recv_update(channel, rssi, s_send_recv_tx_bytes, s_send_recv_rx_bytes,
-                                  tud_mounted());
-    _lock_release(&lvgl_api_lock);
-}
-
-static void example_usb_cdc_write_bytes(const uint8_t *data, size_t len)
-{
-    if (!s_usb_cdc_ready || !tud_mounted() || data == NULL || len == 0) {
-        return;
-    }
-
-    tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0, data, len);
-    tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, 0);
-}
-
 static void example_usb_cdc_init(void)
 {
     // ESP32-P4 USB OTG 1.1 Full-Speed peripheral uses GPIO26 (D-) and GPIO27 (D+).
@@ -310,240 +234,15 @@ static void example_usb_cdc_init(void)
 
     tinyusb_config_cdcacm_t acm_cfg = {
         .cdc_port = TINYUSB_CDC_ACM_0,
-        .callback_rx = example_usb_cdc_rx_callback,
+        // One radio task drains CDC and services both chips.
+        .callback_rx = NULL,
         .callback_rx_wanted_char = NULL,
-        .callback_line_state_changed = NULL,
-        .callback_line_coding_changed = NULL,
+        .callback_line_state_changed = example_usb_line_state,
+        .callback_line_coding_changed = example_usb_line_coding,
     };
 
     ESP_ERROR_CHECK(tinyusb_cdcacm_init(&acm_cfg));
-    s_usb_cdc_ready = true;
     ESP_LOGI(TAG, "USB CDC ACM ready on GPIO26/27");
-}
-
-static void example_usb_cdc_rx_callback(int itf, cdcacm_event_t *event)
-{
-    uint8_t buffer[EXAMPLE_USB_CDC_RX_BUF_SIZE];
-    size_t rx_size = 0;
-
-    (void)event;
-
-    if (s_radio_ui_mode != EXAMPLE_RADIO_UI_MODE_SEND_RECV) {
-        return;
-    }
-
-    if (tinyusb_cdcacm_read(itf, buffer, sizeof(buffer), &rx_size) != ESP_OK || rx_size == 0) {
-        return;
-    }
-
-    if (!Si446x_TX(s_radio0, buffer, (uint8_t)rx_size, s_send_recv_channel, SI446X_STATE_RX)) {
-        static const char busy_msg[] = "[radio busy]\r\n";
-        example_usb_cdc_write_bytes((const uint8_t *)busy_msg, sizeof(busy_msg) - 1);
-    } else {
-        s_send_recv_tx_bytes += rx_size;
-    }
-}
-
-void example_radio_set_ui_mode(uint8_t mode)
-{
-    /* mode is example_ui_mode_t from lvgl_demo_ui: HOME=0, SCANNER=1, SEND_RECV=2
-     * EXAMPLE_RADIO_UI_MODE_SEND_RECV=1 — do NOT compare against it here. */
-    s_radio_ui_mode = (mode == 2u) /* EXAMPLE_UI_MODE_SEND_RECV */
-                      ? EXAMPLE_RADIO_UI_MODE_SEND_RECV
-                      : EXAMPLE_RADIO_UI_MODE_SCANNER;
-    if (s_radio_ui_mode == EXAMPLE_RADIO_UI_MODE_SEND_RECV) {
-        s_send_recv_tx_bytes = 0;
-        s_send_recv_rx_bytes = 0;
-    }
-}
-
-void example_radio_set_send_recv_channel(uint8_t channel)
-{
-    if (channel > EXAMPLE_SCANNER_MAX_CHANNEL) {
-        channel = EXAMPLE_SCANNER_MAX_CHANNEL;
-    }
-    s_send_recv_channel = channel;
-}
-
-uint8_t example_radio_get_send_recv_channel(void)
-{
-    return s_send_recv_channel;
-}
-
-/* Radio selection setters — called from LVGL UI callbacks */
-void example_radio_set_scanner_radio(uint8_t sel)
-{
-    if (sel > 1) sel = 1;  /* Scanner: 0=R0, 1=R1 only */
-    s_scanner_radio_sel = sel;
-}
-
-void example_radio_set_send_recv_radio(uint8_t sel)
-{
-    if (sel > 2) sel = 2;  /* Send&Recv: 0=R0, 1=R1, 2=Diversity */
-    s_send_recv_radio_sel = sel;
-}
-
-uint8_t example_radio_get_scanner_radio(void)   { return s_scanner_radio_sel; }
-uint8_t example_radio_get_send_recv_radio(void) { return s_send_recv_radio_sel; }
-
-static void example_si446x_radio_task(void *arg)
-{
-    const TickType_t sample_delay = pdMS_TO_TICKS(EXAMPLE_SCANNER_SAMPLE_INTERVAL_MS);
-    const TickType_t send_recv_delay = pdMS_TO_TICKS(EXAMPLE_SEND_RECV_RSSI_PERIOD_MS);
-    const uint32_t sample_count = EXAMPLE_SCANNER_DWELL_TIME_MS / EXAMPLE_SCANNER_SAMPLE_INTERVAL_MS;
-    uint32_t sweep_count = 0;
-    uint8_t active_send_recv_channel = UINT8_MAX;
-
-    while (1) {
-        if (s_radio_ui_mode == EXAMPLE_RADIO_UI_MODE_SCANNER) {
-            /* Choose scanner radio based on user selection */
-            si446x_handle_t scan_radio = (s_scanner_radio_sel == 1 && s_radio1) ? s_radio1 : s_radio0;
-            active_send_recv_channel = UINT8_MAX;
-            for (uint16_t channel = EXAMPLE_SCANNER_MIN_CHANNEL; channel <= EXAMPLE_SCANNER_MAX_CHANNEL; channel++) {
-                int16_t peak_rssi = INT16_MIN;
-
-                if (s_radio_ui_mode != EXAMPLE_RADIO_UI_MODE_SCANNER) {
-                    break;
-                }
-
-                s_scanner_channel = (uint8_t)channel;
-                Si446x_RX(scan_radio, (uint8_t)channel);
-
-                for (uint32_t sample = 0; sample < sample_count; sample++) {
-                    vTaskDelay(sample_delay);
-
-                    int16_t rssi = Si446x_getRSSI(scan_radio);
-                    if (rssi > peak_rssi) {
-                        peak_rssi = rssi;
-                    }
-                }
-
-                s_scanner_rssi[channel - EXAMPLE_SCANNER_MIN_CHANNEL] = peak_rssi;
-                example_scanner_push_ui_update(channel, peak_rssi, sweep_count);
-            }
-
-            sweep_count++;
-            continue;
-        }
-
-        if (active_send_recv_channel != s_send_recv_channel) {
-            active_send_recv_channel = s_send_recv_channel;
-            /* Arm RX on selected radio(s) */
-            if (s_send_recv_radio_sel == 1 && s_radio1) {
-                Si446x_RX(s_radio1, active_send_recv_channel);
-            } else if (s_send_recv_radio_sel == 2) {
-                /* Diversity: arm both */
-                Si446x_RX(s_radio0, active_send_recv_channel);
-                if (s_radio1) Si446x_RX(s_radio1, active_send_recv_channel);
-            } else {
-                Si446x_RX(s_radio0, active_send_recv_channel);
-            }
-        }
-
-        /* Poll RSSI from active radio */
-        si446x_handle_t active_radio = (s_send_recv_radio_sel == 1 && s_radio1) ? s_radio1 : s_radio0;
-        s_send_recv_rssi = Si446x_getRSSI(active_radio);
-        example_send_recv_push_ui_update(active_send_recv_channel, s_send_recv_rssi);
-        vTaskDelay(send_recv_delay);
-    }
-}
-
-/* Callback: radio0 (primary) packet received */
-static void example_radio0_rxcomplete(si446x_handle_t dev, uint8_t length,
-                                      int16_t rssi, void *user_data)
-{
-    (void)user_data;
-    if (s_radio_ui_mode == EXAMPLE_RADIO_UI_MODE_SEND_RECV) {
-        /* Ignore radio0 data when user selected radio1 exclusively */
-        if (s_send_recv_radio_sel == 1) {
-            uint8_t discard[SI446X_MAX_PACKET_LEN];
-            if (length > sizeof(discard)) length = sizeof(discard);
-            Si446x_read(dev, discard, length);
-            Si446x_RX(dev, s_send_recv_channel);
-            return;
-        }
-        uint8_t buffer[SI446X_MAX_PACKET_LEN];
-        if (length > sizeof(buffer)) length = sizeof(buffer);
-        Si446x_read(dev, buffer, length);
-        s_send_recv_rssi = rssi;
-        s_send_recv_rx_bytes += length;
-        example_send_recv_push_ui_update(s_send_recv_channel, s_send_recv_rssi);
-        example_usb_cdc_write_bytes(buffer, length);
-        Si446x_RX(dev, s_send_recv_channel);
-        return;
-    }
-    /* Scanner mode: only service radio0 if it is the selected scanner radio */
-    if (s_scanner_radio_sel == 0) {
-        Si446x_RX(dev, s_scanner_channel);
-    }
-}
-
-/* Callback: radio0 (primary) CRC error */
-static void example_radio0_rxinvalid(si446x_handle_t dev, int16_t rssi, void *user_data)
-{
-    (void)user_data;
-    if (s_radio_ui_mode == EXAMPLE_RADIO_UI_MODE_SEND_RECV) {
-        if (s_send_recv_radio_sel != 1) {
-            s_send_recv_rssi = rssi;
-            example_send_recv_push_ui_update(s_send_recv_channel, s_send_recv_rssi);
-        }
-        Si446x_RX(dev, s_send_recv_channel);
-        return;
-    }
-    if (s_scanner_radio_sel == 0) {
-        Si446x_RX(dev, s_scanner_channel);
-    }
-}
-
-/* Callback: radio1 (diversity) packet received — forward to CDC as backup */
-static void example_radio1_rxcomplete(si446x_handle_t dev, uint8_t length,
-                                      int16_t rssi, void *user_data)
-{
-    (void)user_data;
-    if (s_radio_ui_mode != EXAMPLE_RADIO_UI_MODE_SEND_RECV) {
-        /* Scanner: service radio1 only if selected */
-        if (s_scanner_radio_sel == 1) {
-            Si446x_RX(dev, s_scanner_channel);
-        }
-        return;
-    }
-    /* Exclusive radio1 mode: always accept */
-    if (s_send_recv_radio_sel == 1) {
-        uint8_t buffer[SI446X_MAX_PACKET_LEN];
-        if (length > sizeof(buffer)) length = sizeof(buffer);
-        Si446x_read(dev, buffer, length);
-        s_send_recv_rssi = rssi;
-        s_send_recv_rx_bytes += length;
-        example_send_recv_push_ui_update(s_send_recv_channel, s_send_recv_rssi);
-        example_usb_cdc_write_bytes(buffer, length);
-        Si446x_RX(dev, s_send_recv_channel);
-        return;
-    }
-    /* Diversity mode: use radio1 only when RSSI is better than radio0's last */
-    if (s_send_recv_radio_sel == 2 && rssi > s_send_recv_rssi) {
-        uint8_t buffer[SI446X_MAX_PACKET_LEN];
-        if (length > sizeof(buffer)) length = sizeof(buffer);
-        Si446x_read(dev, buffer, length);
-        s_send_recv_rssi = rssi;
-        s_send_recv_rx_bytes += length;
-        example_send_recv_push_ui_update(s_send_recv_channel, s_send_recv_rssi);
-        example_usb_cdc_write_bytes(buffer, length);
-    } else {
-        /* Drain FIFO even if not used */
-        uint8_t discard[SI446X_MAX_PACKET_LEN];
-        if (length > sizeof(discard)) length = sizeof(discard);
-        Si446x_read(dev, discard, length);
-    }
-    Si446x_RX(dev, s_send_recv_channel);
-}
-
-/* Callback: radio1 (diversity) CRC error */
-static void example_radio1_rxinvalid(si446x_handle_t dev, int16_t rssi, void *user_data)
-{
-    (void)rssi;
-    (void)user_data;
-    Si446x_RX(dev, (s_radio_ui_mode == EXAMPLE_RADIO_UI_MODE_SEND_RECV)
-                    ? s_send_recv_channel : s_scanner_channel);
 }
 
 static void example_lvgl_port_task(void *arg)
@@ -722,71 +421,14 @@ void example_init_lcd_panel(esp_lcd_panel_io_handle_t io_handle, esp_lcd_panel_h
 
 void app_main(void)
 {
-    bool radio_ready = false;
-
-    // ---- USB CDC 优先初始化，确保 Windows 能在设备启动时完成枚举 ----
     example_usb_cdc_init();
-
-    for (size_t i = 0; i < EXAMPLE_SCANNER_CHANNEL_COUNT; i++) {
-        s_scanner_rssi[i] = -130;
+    radio_app_init();
+    esp_err_t sd = sd_storage_mount();
+    if (sd != ESP_OK && sd != ESP_ERR_NOT_FOUND) {
+        ESP_LOGW(TAG, "SD card unavailable: %s", esp_err_to_name(sd));
     }
-
-    // ---- Si446x Radio0 (SPI2_HOST, primary) ----
-    ESP_LOGI(TAG, "=== Si446x Radio0 Init ===");
-    si446x_config_t radio0_cfg = {
-        .spi_host           = SPI2_HOST,
-        .pin_mosi           = SI446X_PIN_MOSI,
-        .pin_miso           = SI446X_PIN_MISO,
-        .pin_sclk           = SI446X_PIN_SCLK,
-        .pin_cs             = SI446X_PIN_CS,
-        .pin_sdn            = SI446X_PIN_SDN,
-        .pin_irq            = SI446X_PIN_IRQ,
-        .spi_clock_speed_hz = 4000000,
-        .cb_rxcomplete      = example_radio0_rxcomplete,
-        .cb_rxinvalid       = example_radio0_rxinvalid,
-    };
-    s_radio0 = Si446x_init(&radio0_cfg);
-    if (s_radio0) {
-        si446x_info_t info;
-        Si446x_getInfo(s_radio0, &info);
-        ESP_LOGI(TAG, "Radio0 Part: 0x%04X  Rev: %d  ROM: %d", info.part, info.chipRev, info.romId);
-        float temp = Si446x_adc_temperature(s_radio0);
-        ESP_LOGI(TAG, "Radio0 Temp: %.1f C", temp);
-        radio_ready = true;
-    } else {
-        ESP_LOGE(TAG, "Radio0 init FAILED");
-    }
-
-    // ---- Si446x Radio1 (SPI3_HOST, diversity) ----
-    ESP_LOGI(TAG, "=== Si446x Radio1 Init ===");
-    si446x_config_t radio1_cfg = {
-        .spi_host           = SPI3_HOST,
-        .pin_mosi           = SI446X1_PIN_MOSI,
-        .pin_miso           = SI446X1_PIN_MISO,
-        .pin_sclk           = SI446X1_PIN_SCLK,
-        .pin_cs             = SI446X1_PIN_CS,
-        .pin_sdn            = SI446X1_PIN_SDN,
-        .pin_irq            = SI446X1_PIN_IRQ,
-        .spi_clock_speed_hz = 4000000,
-        .cb_rxcomplete      = example_radio1_rxcomplete,
-        .cb_rxinvalid       = example_radio1_rxinvalid,
-        .rf_config          = s_radio1_config,   // Radio1 独立配置
-    };
-    s_radio1 = Si446x_init(&radio1_cfg);
-    if (s_radio1) {
-        si446x_info_t info1;
-        Si446x_getInfo(s_radio1, &info1);
-        ESP_LOGI(TAG, "Radio1 Part: 0x%04X  Rev: %d  ROM: %d", info1.part, info1.chipRev, info1.romId);
-        radio_ready = true;
-    } else {
-        ESP_LOGE(TAG, "Radio1 init FAILED (diversity disabled)");
-    }
-
-    if (radio_ready) {
-        xTaskCreate(example_si446x_service_task, "si446x_svc",
-                    EXAMPLE_SI446X_SERVICE_TASK_STACK_SIZE, NULL,
-                    EXAMPLE_SI446X_SERVICE_TASK_PRIORITY, NULL);
-    }
+    bool logging_available = scan_log_init(sd == ESP_OK);
+    ESP_LOGI(TAG, "Scan logging %s", logging_available ? "available" : "unavailable");
 
 #if EXAMPLE_PIN_NUM_BK_LIGHT >= 0
     ESP_LOGI(TAG, "Turn off LCD backlight");
@@ -891,21 +533,11 @@ void app_main(void)
         ESP_LOGE(TAG, "CST816 init failed: %s", esp_err_to_name(touch_ret));
     }
 
-    ESP_LOGI(TAG, "Create LVGL task");
-    xTaskCreate(example_lvgl_port_task, "LVGL", EXAMPLE_LVGL_TASK_STACK_SIZE, NULL, EXAMPLE_LVGL_TASK_PRIORITY, NULL);
-
-    ESP_LOGI(TAG, "Display LVGL animation");
-    // Lock the mutex due to the LVGL APIs are not thread-safe
-    _lock_acquire(&lvgl_api_lock);
     example_lvgl_demo_ui(display);
-    example_lvgl_radio_scanner_update(s_scanner_rssi, EXAMPLE_SCANNER_CHANNEL_COUNT,
-                                      EXAMPLE_SCANNER_MIN_CHANNEL, s_scanner_rssi[0], 0);
-    example_lvgl_send_recv_update(s_send_recv_channel, s_send_recv_rssi, 0, 0, false);
-    _lock_release(&lvgl_api_lock);
-
-    if (radio_ready) {
-        xTaskCreate(example_si446x_radio_task, "si446x_radio",
-                    EXAMPLE_SI446X_RADIO_TASK_STACK_SIZE, NULL,
-                    EXAMPLE_SI446X_RADIO_TASK_PRIORITY, NULL);
+    if (xTaskCreate(example_lvgl_port_task, "LVGL", EXAMPLE_LVGL_TASK_STACK_SIZE, NULL,
+                    EXAMPLE_LVGL_TASK_PRIORITY, NULL) != pdPASS ||
+        xTaskCreate(radio_app_task, "radio", 8192, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to start application tasks");
+        abort();
     }
 }

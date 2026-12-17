@@ -1,0 +1,193 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="using:RFStation.Desktop" xmlns:core="using:RFStation.Core" x:Class="RFStation.Desktop.MainWindow"
+        Title="RFStation" Width="1210" Height="820" MinWidth="1000" MinHeight="660"
+        WindowStartupLocation="CenterScreen">
+  <Grid RowDefinitions="72,*,46" Margin="22,0">
+    <Grid ColumnDefinitions="Auto,*,Auto,176,Auto,Auto" ColumnSpacing="10">
+      <Border Width="38" Height="38" CornerRadius="11" Background="#153A42">
+        <Path Stroke="#50E4D6" StrokeThickness="2.4" HorizontalAlignment="Center"
+              VerticalAlignment="Center" Data="M0,11 L4,11 7,4 11,20 15,0 18,11 23,11"/>
+      </Border>
+      <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+        <TextBlock FontWeight="Bold" FontSize="23" Text="RFStation"/>
+        <Border Background="#1A293C" CornerRadius="5" Padding="8,4" VerticalAlignment="Center">
+          <TextBlock Classes="tag" Text="P4"/>
+        </Border>
+      </StackPanel>
+      <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0" Spacing="8">
+        <Ellipse x:Name="Indicator" Width="8" Height="8" Fill="#8396AB"/>
+        <TextBlock x:Name="LinkState" Classes="caption" Text="Offline"/>
+      </StackPanel>
+      <ComboBox Grid.Column="3" x:Name="Ports" PlaceholderText="USB port" VerticalAlignment="Center"/>
+      <Button Grid.Column="4" x:Name="Refresh" Click="RefreshPorts" Content="Refresh" VerticalAlignment="Center"/>
+      <Button Grid.Column="5" x:Name="Connect" Click="ConnectClick" Width="116" Classes="primary"
+              Content="Connect" VerticalAlignment="Center"/>
+    </Grid>
+    <Grid Grid.Row="1" ColumnDefinitions="314,*" ColumnSpacing="16">
+      <Border Classes="panel">
+        <Grid RowDefinitions="*,Auto">
+          <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel x:Name="Inputs" Margin="18,20,18,14" Spacing="15">
+              <TextBlock Classes="title" Text="Radio controls"/>
+              <Border Background="#0B1522" CornerRadius="8" Padding="3">
+                <UniformGrid Columns="4">
+                  <RadioButton x:Name="ScanMode" Classes="mode" GroupName="Mode" Content="Scan" IsChecked="True"/>
+                  <RadioButton x:Name="RxMode" Classes="mode" GroupName="Mode" Content="RX"/>
+                  <RadioButton x:Name="TxMode" Classes="mode" GroupName="Mode" Content="TX"/>
+                  <RadioButton x:Name="ProfileMode" Classes="mode" GroupName="Mode" Content="Profile"/>
+                </UniformGrid>
+              </Border>
+              <StackPanel Spacing="6">
+                <TextBlock Classes="caption" Text="Radio"/>
+                <ComboBox x:Name="Radio" SelectedIndex="0">
+                  <ComboBoxItem Content="R0   ·   433 MHz   ·   OOK"/>
+                  <ComboBoxItem Content="R1   ·   915 MHz   ·   2FSK"/>
+                  <ComboBoxItem x:Name="Both" Content="Both receivers" IsVisible="False"/>
+                </ComboBox>
+              </StackPanel>
+              <StackPanel x:Name="ScanOptions" Spacing="14">
+                <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
+                  <StackPanel Spacing="6">
+                    <TextBlock Classes="caption" Text="First channel"/>
+                    <TextBox x:Name="First" Text="0" MaxLength="2"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="1" Spacing="6">
+                    <TextBlock Classes="caption" Text="Last channel"/>
+                    <TextBox x:Name="Last" Text="63" MaxLength="2"/>
+                  </StackPanel>
+                </Grid>
+                <StackPanel Spacing="6">
+                  <TextBlock Classes="caption" Text="Dwell per channel (ms)"/>
+                  <TextBox x:Name="Dwell" Text="80" MaxLength="4"/>
+                  <TextBlock Classes="caption" Text="5–1000 ms in 5 ms steps"/>
+                </StackPanel>
+                <StackPanel>
+                  <CheckBox x:Name="Hold" Content="Hold peak signal" IsChecked="True"/>
+                  <CheckBox x:Name="LogToCard" Content="Save to microSD" IsEnabled="False"/>
+                </StackPanel>
+              </StackPanel>
+              <StackPanel x:Name="Tuning" Spacing="6" IsVisible="False">
+                <TextBlock Classes="caption" Text="Channel (0–63)"/>
+                <TextBox x:Name="Channel" Text="0" MaxLength="2"/>
+              </StackPanel>
+              <StackPanel x:Name="ProfileOptions" Spacing="14" IsVisible="False">
+                <StackPanel Spacing="6">
+                  <TextBlock Classes="caption" Text="Payload length in bytes"/>
+                  <TextBox x:Name="FixedLength" Text="0" MaxLength="2"/>
+                  <TextBlock Classes="caption" Text="0 for variable length or 1–63 for fixed length"/>
+                </StackPanel>
+                <StackPanel Spacing="6">
+                  <TextBlock Classes="caption" Text="Sync word (hex)"/>
+                  <TextBox x:Name="SyncWord" Text="B42B" MaxLength="4"/>
+                </StackPanel>
+                <TextBlock Classes="caption" Text="The radio returns to its default profile when the USB session ends."/>
+              </StackPanel>
+              <StackPanel x:Name="TxOptions" Spacing="8" IsVisible="False">
+                <TextBlock Classes="caption" Text="Packet payload"/>
+                <ComboBox x:Name="EncodingChoice" SelectedIndex="0">
+                  <ComboBoxItem Content="Hexadecimal"/>
+                  <ComboBoxItem Content="UTF-8 text"/>
+                </ComboBox>
+                <TextBox x:Name="Payload" Watermark="48 65 6C 6C 6F" TextWrapping="Wrap" MinHeight="70" MaxLength="188"/>
+                <TextBlock Classes="caption" x:Name="PayloadInfo"/>
+              </StackPanel>
+              <Border Background="#0B1522" CornerRadius="8" Padding="13">
+                <StackPanel Spacing="5">
+                  <TextBlock Classes="tag" x:Name="PreviewTitle" Text="TUNING"/>
+                  <TextBlock x:Name="Preview" FontWeight="SemiBold" Foreground="#64DDD3" TextWrapping="Wrap"/>
+                  <TextBlock x:Name="Hint" Classes="caption"/>
+                </StackPanel>
+              </Border>
+              <CheckBox x:Name="Arm" Foreground="#FFB457" IsVisible="False" Content="Arm one transmission"/>
+            </StackPanel>
+          </ScrollViewer>
+          <Border Grid.Row="1" Padding="18,14" BorderThickness="0,1,0,0" BorderBrush="#243447">
+            <Grid ColumnDefinitions="*,78" ColumnSpacing="10">
+              <Button x:Name="RunAction" Classes="primary" Click="RunClick" HorizontalAlignment="Stretch" Height="40"/>
+              <Button Grid.Column="1" x:Name="Stop" Click="StopClick" Content="Stop" HorizontalAlignment="Stretch" Height="40"/>
+            </Grid>
+          </Border>
+        </Grid>
+      </Border>
+      <Grid Grid.Column="1" RowDefinitions="1.55*,*" RowSpacing="16">
+        <Border Classes="panel" Padding="18,16,18,10">
+          <Grid RowDefinitions="Auto,Auto,*,Auto" RowSpacing="8">
+            <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="16">
+              <TextBlock Classes="title" Text="Signal spectrum" VerticalAlignment="Center"/>
+              <TextBlock Grid.Column="1" Text="━  Live" Foreground="#40D6CB" VerticalAlignment="Center"/>
+              <TextBlock Grid.Column="2" x:Name="PeakKey" Text="━  Peak" Foreground="#FFB457" VerticalAlignment="Center"/>
+              <Button Grid.Column="3" Classes="compact" x:Name="ExportScan" Click="ExportClick" Content="Export CSV" IsEnabled="False"/>
+            </Grid>
+            <Grid Grid.Row="1" ColumnDefinitions="*,Auto" Margin="0,2,0,0">
+              <TextBlock Classes="caption" VerticalAlignment="Center" x:Name="RangeLabel"/>
+              <TextBlock Grid.Column="1" Foreground="#FFB457" FontWeight="SemiBold" x:Name="Strongest" VerticalAlignment="Center"/>
+            </Grid>
+            <Grid Grid.Row="2">
+              <local:SpectrumPlot x:Name="Plot"/>
+              <Border x:Name="NoScan" Background="#EC111C2B" Padding="14,8" CornerRadius="6"
+                      HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False">
+                <TextBlock Classes="caption" Text="Start a scan to measure signal strength"/>
+              </Border>
+            </Grid>
+            <Grid Grid.Row="3" ColumnDefinitions="*,Auto" Margin="0,0,0,3">
+              <TextBlock x:Name="SweepLabel" Classes="caption" Text="0 samples"/>
+              <TextBlock Grid.Column="1" Classes="caption" Text="Select a point to set the packet channel"/>
+            </Grid>
+          </Grid>
+        </Border>
+        <Border Grid.Row="1" Classes="panel" Padding="18,13,18,8">
+          <Grid RowDefinitions="Auto,30,*" RowSpacing="5">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
+              <TextBlock Classes="title" Text="Packets" VerticalAlignment="Center"/>
+              <TextBlock Grid.Column="1" Classes="caption" x:Name="PacketCount" Text="0 captured" VerticalAlignment="Center"/>
+              <Button Grid.Column="2" x:Name="Clear" Classes="compact" Content="Clear" Click="ClearClick" IsEnabled="False"/>
+              <Button Grid.Column="3" Classes="compact" x:Name="ExportPackets" Click="ExportClick" Content="Export CSV" IsEnabled="False"/>
+            </Grid>
+            <Grid Grid.Row="1" ColumnDefinitions="102,70,46,80,64,*" Margin="8,0">
+              <TextBlock Classes="tag" Text="LOCAL TIME"/>
+              <TextBlock Grid.Column="1" Classes="tag" Text="RADIO"/>
+              <TextBlock Grid.Column="2" Classes="tag" Text="CH"/>
+              <TextBlock Grid.Column="3" Classes="tag" Text="MHz"/>
+              <TextBlock Grid.Column="4" Classes="tag" Text="dBm"/>
+              <TextBlock Grid.Column="5" Classes="tag" Text="PAYLOAD · HEX"/>
+            </Grid>
+            <Grid Grid.Row="2">
+              <ListBox x:Name="Rows" Background="Transparent" BorderThickness="0" Padding="0"
+                       ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <ListBox.Styles>
+                  <Style Selector="ListBoxItem">
+                    <Setter Property="Padding" Value="8,5"/>
+                    <Setter Property="Margin" Value="0"/>
+                    <Setter Property="MinHeight" Value="28"/>
+                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                    <Setter Property="FontSize" Value="13"/>
+                  </Style>
+                </ListBox.Styles>
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="core:PacketRow" x:CompileBindings="True">
+                    <Grid ColumnDefinitions="102,70,46,80,64,*">
+                      <TextBlock Text="{Binding Time}" Foreground="#9CAFCA"/>
+                      <TextBlock Grid.Column="1" Text="{Binding Label}" Foreground="#64DDD3" FontWeight="SemiBold"/>
+                      <TextBlock Grid.Column="2" Text="{Binding Channel}"/>
+                      <TextBlock Grid.Column="3" Text="{Binding Frequency}"/>
+                      <TextBlock Grid.Column="4" Text="{Binding Signal}"/>
+                      <SelectableTextBlock Grid.Column="5" Text="{Binding Hex}" TextWrapping="Wrap"/>
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <TextBlock x:Name="NoPackets" HorizontalAlignment="Center" VerticalAlignment="Center"
+                         Classes="caption" Text="Received and sent packets will appear here" IsHitTestVisible="False"/>
+            </Grid>
+          </Grid>
+        </Border>
+      </Grid>
+    </Grid>
+    <Grid Grid.Row="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="14">
+      <TextBlock x:Name="Feedback" VerticalAlignment="Center" FontSize="13" TextTrimming="CharacterEllipsis"/>
+      <TextBlock x:Name="DeviceInfo" Grid.Column="1" Classes="caption" VerticalAlignment="Center"/>
+      <Button Grid.Column="2" x:Name="ReadStatus" Classes="compact" Content="Status" Click="StatusClick"/>
+    </Grid>
+  </Grid>
+</Window>

@@ -11,7 +11,9 @@
 #include <stdint.h>
 #include "si446x_config.h"
 
-#define SI446X_MAX_PACKET_LEN   128 ///< Maximum packet length
+#define SI446X_MAX_PACKET_LEN   63  ///< Each 64-byte FIFO also contains a length byte
+#define SI446X_RSSI_INVALID     INT16_MIN
+#define SI446X_DEFAULT_SYNC_WORD 0xB42B ///< Property order, high byte first
 #define SI446X_MAX_TX_POWER     127 ///< Maximum TX power (+20dBm/100mW)
 
 #define SI446X_WUT_RUN  1 ///< Wake the microcontroller when the WUT expires
@@ -213,17 +215,17 @@ extern "C" {
 si446x_handle_t Si446x_init(const si446x_config_t *config);
 
 /**
- * @brief De-initialize and free a device handle
+ * @brief De-initialize and free a device handle after stopping all callers
  */
 void Si446x_deinit(si446x_handle_t dev);
 
 /**
- * @brief Get chip info
+ * @brief Get chip info. Returns 1 on success, 0 on error.
  */
-void Si446x_getInfo(si446x_handle_t dev, si446x_info_t *info);
+uint8_t Si446x_getInfo(si446x_handle_t dev, si446x_info_t *info);
 
 /**
- * @brief Get the current RSSI (radio must be in RX mode)
+ * @brief Get current RSSI in RX mode, or SI446X_RSSI_INVALID on error.
  */
 int16_t Si446x_getRSSI(si446x_handle_t dev);
 
@@ -235,23 +237,32 @@ void Si446x_setTxPower(si446x_handle_t dev, uint8_t pwr);
 /**
  * @brief Enable or disable callbacks
  */
-void Si446x_setupCallback(si446x_handle_t dev, uint16_t callbacks, uint8_t state);
+uint8_t Si446x_setupCallback(si446x_handle_t dev, uint16_t callbacks, uint8_t state);
 
 /**
- * @brief Read received data from FIFO
+ * @brief Stop reception and set framing and sync. Call Si446x_RX afterwards.
+ * @param fixed_len 0 for a one-byte length prefix, 1..63 for an exact length.
+ * @param sync_word Two sync bytes in property order (high byte first).
+ * @return 1 on success. Reapply on I/O failure before resuming TX/RX.
  */
-void Si446x_read(si446x_handle_t dev, void *buff, uint8_t len);
+uint8_t Si446x_setPacketProfile(si446x_handle_t dev, uint8_t fixed_len, uint16_t sync_word);
 
 /**
- * @brief Transmit a packet
- * @return 0 on failure (already transmitting), 1 on success
+ * @brief Read payload bytes during cb_rxcomplete. Returns 1 on success, 0 on error.
  */
-uint8_t Si446x_TX(si446x_handle_t dev, void *packet, uint8_t len, uint8_t channel, si446x_state_t onTxFinish);
+uint8_t Si446x_read(si446x_handle_t dev, void *buff, uint8_t len);
 
 /**
- * @brief Enter receive mode
+ * @brief Submit a packet of 1..SI446X_MAX_PACKET_LEN bytes.
+ * @return 1 when submitted, 0 on invalid arguments, busy or transport failure.
+ * Poll Si446x_SERVICE until cb_sent confirms transmission or an error occurs.
  */
-void Si446x_RX(si446x_handle_t dev, uint8_t channel);
+uint8_t Si446x_TX(si446x_handle_t dev, const void *packet, uint8_t len, uint8_t channel, si446x_state_t onTxFinish);
+
+/**
+ * @brief Arm reception of one packet. Returns 1 on success, 0 on error or busy.
+ */
+uint8_t Si446x_RX(si446x_handle_t dev, uint8_t channel);
 
 /**
  * @brief Set low battery voltage alarm threshold (mV)
@@ -275,7 +286,7 @@ void Si446x_disableWUT(si446x_handle_t dev);
 uint8_t Si446x_sleep(si446x_handle_t dev);
 
 /**
- * @brief Get current radio state
+ * @brief Get current radio state, or SI446X_STATE_NOCHANGE on error.
  */
 si446x_state_t Si446x_getState(si446x_handle_t dev);
 
@@ -310,9 +321,11 @@ uint8_t Si446x_readGPIO(si446x_handle_t dev);
 uint8_t Si446x_dump(si446x_handle_t dev, void *buff, uint8_t group);
 
 /**
- * @brief Process radio interrupts (call this periodically or from IRQ handler)
+ * @brief Poll from task context. Callbacks run synchronously under a recursive lock.
+ * @return 1 on success (including idle or invalid-packet callbacks), 0 on
+ * transport, chip or TX completion errors. Re-arm RX after an error.
  */
-void Si446x_SERVICE(si446x_handle_t dev);
+uint8_t Si446x_SERVICE(si446x_handle_t dev);
 
 #ifdef __cplusplus
 }

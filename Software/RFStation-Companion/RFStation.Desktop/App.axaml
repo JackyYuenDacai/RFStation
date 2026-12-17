@@ -1,0 +1,107 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="RFStation.Desktop.App" RequestedThemeVariant="Dark">
+  <Application.Styles>
+    <FluentTheme>
+      <FluentTheme.Palettes>
+        <ColorPaletteResources x:Key="Dark" Accent="#40D6CB" RegionColor="#111C2B"
+                               BaseHigh="#ECF3FB" BaseLow="#28384A" BaseMedium="#9FB0C5"/>
+      </FluentTheme.Palettes>
+    </FluentTheme>
+    <Style Selector="Window">
+      <Setter Property="FontFamily" Value="avares://Avalonia.Fonts.Inter/Assets#Inter"/>
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="Background" Value="#0A111C"/>
+      <Setter Property="Foreground" Value="#EAF2FA"/>
+      <Setter Property="UseLayoutRounding" Value="True"/>
+    </Style>
+    <Style Selector="Border.panel">
+      <Setter Property="Background" Value="#111C2B"/>
+      <Setter Property="BorderBrush" Value="#25364A"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="12"/>
+      <Setter Property="ClipToBounds" Value="True"/>
+    </Style>
+    <Style Selector="TextBlock.title">
+      <Setter Property="FontSize" Value="17"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style Selector="TextBlock.caption">
+      <Setter Property="Foreground" Value="#A4B6CA"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style Selector="TextBlock.tag">
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="#95ABC1"/>
+      <Setter Property="LetterSpacing" Value="1.1"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style Selector="TextBlock.number">
+      <Setter Property="FontSize" Value="22"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style Selector="Button">
+      <Setter Property="CornerRadius" Value="7"/>
+      <Setter Property="Padding" Value="14,8"/>
+      <Setter Property="MinHeight" Value="36"/>
+      <Setter Property="Background" Value="#203148"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="HorizontalContentAlignment" Value="Center"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="FontWeight" Value="Medium"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.primary">
+      <Setter Property="Background" Value="#40D6CB"/>
+      <Setter Property="Foreground" Value="#071B22"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style Selector="Button.primary:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#74E8DD"/>
+      <Setter Property="Foreground" Value="#071B22"/>
+    </Style>
+    <Style Selector="Button.danger">
+      <Setter Property="Foreground" Value="#FFB457"/>
+      <Setter Property="Background" Value="#392C24"/>
+    </Style>
+    <Style Selector="Button.compact">
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Padding" Value="12,5"/>
+      <Setter Property="MinHeight" Value="30"/>
+    </Style>
+    <Style Selector="ComboBox, TextBox">
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="MinHeight" Value="36"/>
+      <Setter Property="Padding" Value="10,6"/>
+      <Setter Property="Background" Value="#0B1522"/>
+      <Setter Property="BorderBrush" Value="#304359"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="HorizontalAlignment" Value="Stretch"/>
+    </Style>
+    <Style Selector="RadioButton.mode">
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Name="Part" CornerRadius="6" Background="Transparent" Padding="6,9">
+            <ContentPresenter Content="{TemplateBinding Content}" HorizontalAlignment="Center"
+                              VerticalAlignment="Center" FontSize="13" FontWeight="SemiBold"/>
+          </Border>
+        </ControlTemplate>
+      </Setter>
+      <Setter Property="Foreground" Value="#A4B6CA"/>
+      <Setter Property="HorizontalAlignment" Value="Stretch"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="RadioButton.mode:pointerover /template/ Border#Part">
+      <Setter Property="Background" Value="#1A2B40"/>
+    </Style>
+    <Style Selector="RadioButton.mode:checked /template/ Border#Part">
+      <Setter Property="Background" Value="#163B41"/>
+    </Style>
+    <Style Selector="RadioButton.mode:checked">
+      <Setter Property="Foreground" Value="#63E4D7"/>
+    </Style>
+  </Application.Styles>
+</Application>

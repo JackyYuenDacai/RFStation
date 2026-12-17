@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.IO.Ports" Version="10.0.16" />
+    <InternalsVisibleTo Include="RFStation.Core.Tests" />
+    <InternalsVisibleTo Include="RFStation.Mcp.Tests" />
+  </ItemGroup>
+</Project>

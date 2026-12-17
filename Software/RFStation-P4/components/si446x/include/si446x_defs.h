@@ -103,6 +103,8 @@ typedef enum {
 #define SI446X_PACKET_SENT_PEND     5
 #define SI446X_PACKET_RX_PEND       4
 #define SI446X_CRC_ERROR_PEND       3
+#define SI446X_CMD_ERROR_PEND       3
+#define SI446X_FIFO_ERROR_PEND      5
 #define SI446X_INVALID_SYNC_PEND    5
 #define SI446X_SYNC_DETECT_PEND     0
 #define SI446X_LOW_BATT_PEND        1

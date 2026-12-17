@@ -8,39 +8,44 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include "lvgl.h"
-
-extern void example_radio_set_ui_mode(uint8_t mode);
-extern void example_radio_set_send_recv_channel(uint8_t channel);
-extern uint8_t example_radio_get_send_recv_channel(void);
-extern void example_radio_set_scanner_radio(uint8_t sel);
-extern void example_radio_set_send_recv_radio(uint8_t sel);
-extern uint8_t example_radio_get_scanner_radio(void);
-extern uint8_t example_radio_get_send_recv_radio(void);
-
-typedef enum {
-    EXAMPLE_UI_MODE_HOME = 0,
-    EXAMPLE_UI_MODE_SCANNER,
-    EXAMPLE_UI_MODE_SEND_RECV,
-} example_ui_mode_t;
+#include "radio_app.h"
+#include "scan_log.h"
 
 static lv_obj_t *s_status_label;
 static lv_obj_t *s_summary_label;
 static lv_obj_t *s_chart;
 static lv_chart_series_t *s_rssi_series;
-static lv_obj_t *s_scanner_radio_btnmatrix;
+static lv_obj_t *s_scan_range_label;
+static lv_obj_t *s_scan_first_label;
+static lv_obj_t *s_scan_last_label;
+static lv_obj_t *s_dwell_label;
+static lv_obj_t *s_hold_label;
+static lv_obj_t *s_log_label;
+static lv_obj_t *s_log_status;
+static uint32_t s_log_dropped;
+static bool s_log_available;
+static lv_obj_t *s_send_recv_radio_hint;
+static lv_obj_t *s_dual_tx_selector;
+static lv_obj_t *s_send_recv_rssi_title;
 static lv_obj_t *s_send_recv_channel_value_label;
 static lv_obj_t *s_send_recv_rssi_label;
 static lv_obj_t *s_send_recv_rssi_bar;
 static lv_obj_t *s_send_recv_tx_label;
 static lv_obj_t *s_send_recv_rx_label;
+static lv_obj_t *s_send_recv_drop_label;
 static lv_obj_t *s_send_recv_usb_dot;
 static lv_obj_t *s_send_recv_usb_label;
-static lv_obj_t *s_send_recv_radio_btnmatrix;
 static example_ui_mode_t s_ui_mode;
 
 static void example_lvgl_show_home(void);
 static void example_lvgl_show_scanner(void);
 static void example_lvgl_show_send_recv(void);
+static void example_lvgl_show_pc(void);
+
+static bool any_radio_available(void)
+{
+    return example_radio_available(0) || example_radio_available(1);
+}
 
 static void example_lvgl_prepare_root(lv_obj_t *scr)
 {
@@ -54,11 +59,22 @@ static void example_lvgl_prepare_root(lv_obj_t *scr)
     s_summary_label = NULL;
     s_chart = NULL;
     s_rssi_series = NULL;
+    s_scan_range_label = NULL;
+    s_scan_first_label = NULL;
+    s_scan_last_label = NULL;
+    s_dwell_label = NULL;
+    s_hold_label = NULL;
+    s_log_label = NULL;
+    s_log_status = NULL;
+    s_send_recv_radio_hint = NULL;
+    s_dual_tx_selector = NULL;
+    s_send_recv_rssi_title = NULL;
     s_send_recv_channel_value_label = NULL;
     s_send_recv_rssi_label = NULL;
     s_send_recv_rssi_bar = NULL;
     s_send_recv_tx_label = NULL;
     s_send_recv_rx_label = NULL;
+    s_send_recv_drop_label = NULL;
     s_send_recv_usb_dot = NULL;
     s_send_recv_usb_label = NULL;
 }
@@ -84,12 +100,20 @@ static void example_lvgl_nav_event_cb(lv_event_t *e)
 {
     example_ui_mode_t target_mode = (example_ui_mode_t)(uintptr_t)lv_event_get_user_data(e);
 
+    if ((target_mode == EXAMPLE_UI_MODE_SCANNER || target_mode == EXAMPLE_UI_MODE_SEND_RECV) &&
+        !any_radio_available()) {
+        return;
+    }
+
     switch (target_mode) {
     case EXAMPLE_UI_MODE_SCANNER:
         example_lvgl_show_scanner();
         break;
     case EXAMPLE_UI_MODE_SEND_RECV:
         example_lvgl_show_send_recv();
+        break;
+    case EXAMPLE_UI_MODE_PC:
+        example_lvgl_show_pc();
         break;
     case EXAMPLE_UI_MODE_HOME:
     default:
@@ -104,7 +128,11 @@ static lv_obj_t *example_lvgl_create_mode_button(lv_obj_t *parent, const char *t
                                                  lv_color_t accent)
 {
     lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_set_size(btn, 204, 90);
+    if (target_mode != EXAMPLE_UI_MODE_PC && !any_radio_available()) {
+        lv_obj_add_state(btn, LV_STATE_DISABLED);
+    }
+    lv_obj_set_style_pad_all(btn, 0, 0);
+    lv_obj_set_size(btn, 202, 72);
     lv_obj_align(btn, LV_ALIGN_TOP_MID, 0, y);
     lv_obj_set_style_radius(btn, 16, 0);
     lv_obj_set_style_bg_color(btn, lv_color_hex(0x11293d), 0);
@@ -120,13 +148,13 @@ static lv_obj_t *example_lvgl_create_mode_button(lv_obj_t *parent, const char *t
     lv_obj_t *btn_title = lv_label_create(btn);
     lv_label_set_text(btn_title, title);
     lv_obj_set_style_text_color(btn_title, lv_color_hex(0xf4f8fb), 0);
-    lv_obj_align(btn_title, LV_ALIGN_TOP_LEFT, 14, 10);
+    lv_obj_align(btn_title, LV_ALIGN_TOP_LEFT, 14, 9);
 
     lv_obj_t *btn_subtitle = lv_label_create(btn);
     lv_label_set_text(btn_subtitle, subtitle);
     lv_obj_set_width(btn_subtitle, 170);
     lv_obj_set_style_text_color(btn_subtitle, lv_color_hex(0x9fc2df), 0);
-    lv_obj_align(btn_subtitle, LV_ALIGN_TOP_LEFT, 14, 34);
+    lv_obj_align(btn_subtitle, LV_ALIGN_TOP_LEFT, 14, 29);
 
     return btn;
 }
@@ -148,86 +176,328 @@ static void example_lvgl_create_back_button(lv_obj_t *panel)
     lv_obj_center(label);
 }
 
+static void example_lvgl_show_rssi(int16_t rssi)
+{
+    const bool valid = rssi != INT16_MIN;
+    char text[20];
+    if (valid) {
+        snprintf(text, sizeof(text), "%d dBm", rssi);
+    }
+    lv_label_set_text(s_send_recv_rssi_label, valid ? text : "-- dBm");
+    lv_color_t color = lv_color_hex(!valid ? 0x9fc2df :
+                                    rssi >= -70 ? 0x66e0b8 :
+                                    rssi >= -85 ? 0xffb347 : 0xff5555);
+    lv_obj_set_style_text_color(s_send_recv_rssi_label, color, 0);
+    lv_bar_set_value(s_send_recv_rssi_bar, valid ? rssi : -130, LV_ANIM_OFF);
+}
+
 static void example_lvgl_send_recv_channel_event_cb(lv_event_t *e)
 {
     lv_obj_t *slider = lv_event_get_target_obj(e);
     uint8_t channel = (uint8_t)lv_slider_get_value(slider);
     char channel_text[24];
 
-    snprintf(channel_text, sizeof(channel_text), "Channel %u", channel);
+    snprintf(channel_text, sizeof(channel_text), "CH %u", channel);
     if (s_send_recv_channel_value_label != NULL) {
         lv_label_set_text(s_send_recv_channel_value_label, channel_text);
     }
 
     example_radio_set_send_recv_channel(channel);
+    example_lvgl_show_rssi(INT16_MIN);
 }
 
-/* Scanner radio selector: "Radio 0" / "Radio 1" */
+static void example_lvgl_reset_scanner(void)
+{
+    lv_chart_set_all_value(s_chart, s_rssi_series, LV_CHART_POINT_NONE);
+    lv_label_set_text(s_status_label, "Scanning...");
+    lv_label_set_text(s_summary_label, "Peak   --");
+}
+
+typedef enum {
+    SCAN_DWELL, SCAN_HOLD, SCAN_LOG,
+    SCAN_FIRST_DOWN, SCAN_FIRST_UP, SCAN_LAST_DOWN, SCAN_LAST_UP,
+} scan_action_t;
+
+static void update_log_status(void)
+{
+    s_log_available = scan_log_available();
+    s_log_dropped = scan_log_dropped();
+    bool enabled = scan_log_enabled();
+    lv_obj_t *button = lv_obj_get_parent(s_log_label);
+    lv_label_set_text(s_log_label, !s_log_available ? "No SD" : enabled ? "Log on" : "Log off");
+    lv_obj_set_style_bg_color(button, lv_color_hex(enabled ? 0x116352 : 0x173148), 0);
+    if (!s_log_available) {
+        lv_obj_add_state(button, LV_STATE_DISABLED);
+    }
+    lv_label_set_text_fmt(s_log_status, "%s   %lu missed", s_log_available ? "SCAN.CSV" : "Log offline",
+                          (unsigned long)s_log_dropped);
+    lv_obj_set_style_text_color(s_log_status, lv_color_hex(s_log_dropped ? 0xffb347 : 0x9fc2df), 0);
+}
+
+static void update_scan_controls(void)
+{
+    uint8_t first, last;
+    uint16_t dwell_ms;
+    example_scanner_get_range(&first, &last, &dwell_ms);
+    /* LVGL needs two points for a line. A single channel draws a level line. */
+    lv_chart_set_point_count(s_chart, first == last ? 2 : last - first + 1);
+    lv_label_set_text_fmt(s_scan_first_label, "First CH %u", first);
+    lv_label_set_text_fmt(s_scan_last_label, "Last CH %u", last);
+    lv_label_set_text_fmt(s_scan_range_label, "CH %u-%u   Range " LV_SYMBOL_DOWN, first, last);
+    lv_label_set_text_fmt(s_dwell_label, "%u ms", dwell_ms);
+    bool hold = example_scanner_get_hold();
+    lv_label_set_text(s_hold_label, hold ? "Hold on" : "Hold off");
+    lv_obj_set_style_bg_color(lv_obj_get_parent(s_hold_label), lv_color_hex(hold ? 0x116352 : 0x173148), 0);
+}
+
+static void scan_control_event_cb(lv_event_t *e)
+{
+    scan_action_t action = (scan_action_t)(uintptr_t)lv_event_get_user_data(e);
+    if (action == SCAN_LOG) {
+        scan_log_set_enabled(!scan_log_enabled());
+        update_log_status();
+        return;
+    }
+    if (action == SCAN_HOLD) {
+        example_scanner_set_hold(!example_scanner_get_hold());
+    } else {
+        uint8_t first, last;
+        uint16_t dwell;
+        example_scanner_get_range(&first, &last, &dwell);
+        switch (action) {
+        case SCAN_DWELL:
+            dwell = dwell == 20 ? 80 : dwell == 80 ? 200 : 20;
+            break;
+        case SCAN_FIRST_DOWN:
+            if (first == 0) return;
+            first--;
+            break;
+        case SCAN_FIRST_UP:
+            if (first >= last) return;
+            first++;
+            break;
+        case SCAN_LAST_DOWN:
+            if (last <= first) return;
+            last--;
+            break;
+        case SCAN_LAST_UP:
+            if (last >= 63) return;
+            last++;
+            break;
+        default:
+            return;
+        }
+        if (!example_scanner_set_range(first, last, dwell)) {
+            return;
+        }
+    }
+    update_scan_controls();
+    example_lvgl_reset_scanner();
+}
+
+static lv_obj_t *scan_button(lv_obj_t *panel, int x, int y, int width, scan_action_t action, const char *text)
+{
+    lv_obj_t *button = lv_button_create(panel);
+    lv_obj_set_size(button, width, 38);
+    lv_obj_set_style_pad_all(button, 0, 0);
+    lv_obj_set_style_bg_color(button, lv_color_hex(0x173148), 0);
+    lv_obj_align_to(button, s_chart, LV_ALIGN_OUT_BOTTOM_LEFT, x, y);
+    lv_obj_add_event_cb(button, scan_control_event_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)action);
+    if (action >= SCAN_FIRST_DOWN) {
+        lv_obj_add_event_cb(button, scan_control_event_cb, LV_EVENT_LONG_PRESSED_REPEAT, (void *)(uintptr_t)action);
+    }
+    lv_obj_t *label = lv_label_create(button);
+    lv_label_set_text(label, text);
+    lv_obj_set_style_text_color(label, lv_color_hex(0xf4f8fb), 0);
+    lv_obj_center(label);
+    return label;
+}
+
+static lv_obj_t *scan_label(lv_obj_t *panel, int y)
+{
+    lv_obj_t *label = lv_label_create(panel);
+    lv_obj_set_style_text_color(label, lv_color_hex(0x9fc2df), 0);
+    lv_obj_align_to(label, s_chart, LV_ALIGN_OUT_BOTTOM_LEFT, 0, y);
+    return label;
+}
+
+static void create_scan_controls(lv_obj_t *panel)
+{
+    s_dwell_label = scan_button(panel, 0, 4, 64, SCAN_DWELL, "");
+    s_hold_label = scan_button(panel, 69, 4, 64, SCAN_HOLD, "");
+    s_log_label = scan_button(panel, 138, 4, 64, SCAN_LOG, "");
+    s_scan_range_label = scan_label(panel, 46);
+    s_scan_first_label = scan_label(panel, 79);
+    scan_button(panel, 104, 68, 46, SCAN_FIRST_DOWN, "-");
+    scan_button(panel, 156, 68, 46, SCAN_FIRST_UP, "+");
+    s_scan_last_label = scan_label(panel, 123);
+    scan_button(panel, 104, 112, 46, SCAN_LAST_DOWN, "-");
+    scan_button(panel, 156, 112, 46, SCAN_LAST_UP, "+");
+    s_log_status = scan_label(panel, 160);
+    lv_obj_set_width(s_log_status, 202);
+    update_scan_controls();
+    update_log_status();
+}
+
 static void example_lvgl_scanner_radio_event_cb(lv_event_t *e)
 {
     lv_obj_t *btnm = lv_event_get_target_obj(e);
     uint32_t idx   = lv_btnmatrix_get_selected_btn(btnm);
+    if (idx >= 2 || !example_radio_available((uint8_t)idx) || idx == example_radio_get_scanner_radio()) {
+        return;
+    }
     example_radio_set_scanner_radio((uint8_t)idx);
+    example_lvgl_reset_scanner();
 }
 
-/* Send&Recv radio selector: "R0" / "R1" / "Div" */
+static void example_lvgl_update_radio_hint(void)
+{
+    uint8_t selected = example_radio_get_send_recv_radio();
+    if (selected == 2) {
+        lv_obj_add_flag(s_send_recv_radio_hint, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_dual_tx_selector, LV_OBJ_FLAG_HIDDEN);
+        selected = example_radio_get_dual_tx();
+    } else {
+        lv_obj_add_flag(s_dual_tx_selector, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_send_recv_radio_hint, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(s_send_recv_radio_hint, selected == 1 ? "TX/RX   R1   915 MHz" : "TX/RX   R0   433 MHz");
+    }
+    lv_label_set_text(s_send_recv_rssi_title, selected == 1 ? "R1 signal" : "R0 signal");
+}
+
+static void example_lvgl_dual_tx_event_cb(lv_event_t *e)
+{
+    uint32_t idx = lv_btnmatrix_get_selected_btn(lv_event_get_target_obj(e));
+    if (idx >= 2 || !example_radio_available(2) || example_radio_get_send_recv_radio() != 2 ||
+        idx == example_radio_get_dual_tx()) {
+        return;
+    }
+    example_radio_set_dual_tx((uint8_t)idx);
+    example_lvgl_update_radio_hint();
+    example_lvgl_show_rssi(INT16_MIN);
+}
+
 static void example_lvgl_send_recv_radio_event_cb(lv_event_t *e)
 {
     lv_obj_t *btnm = lv_event_get_target_obj(e);
     uint32_t idx   = lv_btnmatrix_get_selected_btn(btnm);
+    if (idx >= 3 || !example_radio_available((uint8_t)idx) || idx == example_radio_get_send_recv_radio()) {
+        return;
+    }
     example_radio_set_send_recv_radio((uint8_t)idx);
+    example_lvgl_update_radio_hint();
+    example_lvgl_show_rssi(INT16_MIN);
 }
 
-static void example_lvgl_radio_scanner_set_defaults(uint16_t count)
+typedef enum {
+    SELECT_SCANNER,
+    SELECT_SEND_RECV,
+    SELECT_DUAL_TX,
+} radio_selector_t;
+
+static lv_obj_t *example_lvgl_radio_selector(lv_obj_t *panel, lv_obj_t *above, radio_selector_t kind)
 {
-    for (uint16_t i = 0; i < count; i++) {
-        lv_chart_set_value_by_id(s_chart, s_rssi_series, i, -130);
+    static const char * const scanner_map[] = {"R0 433 MHz", "R1 915 MHz", ""};
+    static const char * const send_recv_map[] = {"R0", "R1", "RX both", ""};
+    static const char * const dual_tx_map[] = {"TX R0 433", "TX R1 915", ""};
+    const char * const *map = scanner_map;
+    uint8_t selected = example_radio_get_scanner_radio();
+    lv_event_cb_t on_change = example_lvgl_scanner_radio_event_cb;
+    if (kind == SELECT_SEND_RECV) {
+        map = send_recv_map;
+        selected = example_radio_get_send_recv_radio();
+        on_change = example_lvgl_send_recv_radio_event_cb;
+    } else if (kind == SELECT_DUAL_TX) {
+        map = dual_tx_map;
+        selected = example_radio_get_dual_tx();
+        on_change = example_lvgl_dual_tx_event_cb;
     }
-    lv_chart_refresh(s_chart);
+    lv_obj_t *selector = lv_btnmatrix_create(panel);
+    lv_obj_set_size(selector, 202, kind == SELECT_SCANNER ? 40 : 36);
+    lv_obj_align_to(selector, above, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 4);
+    lv_obj_set_style_pad_all(selector, 2, 0);
+    lv_obj_set_style_pad_column(selector, 4, 0);
+    lv_btnmatrix_set_map(selector, map);
+    lv_btnmatrix_set_one_checked(selector, true);
+    for (uint8_t i = 0; map[i][0] != '\0'; i++) {
+        if (!example_radio_available(i)) {
+            lv_btnmatrix_set_btn_ctrl(selector, i, LV_BTNMATRIX_CTRL_DISABLED);
+            continue;
+        }
+        lv_btnmatrix_set_btn_ctrl(selector, i, LV_BTNMATRIX_CTRL_CHECKABLE | LV_BTNMATRIX_CTRL_CLICK_TRIG |
+                                              LV_BTNMATRIX_CTRL_NO_REPEAT);
+        if (i == selected) {
+            lv_btnmatrix_set_btn_ctrl(selector, i, LV_BTNMATRIX_CTRL_CHECKED);
+        }
+    }
+    lv_obj_set_style_bg_color(selector, lv_color_hex(0x0b1824), 0);
+    lv_obj_set_style_border_color(selector, lv_color_hex(0x27465e), 0);
+    lv_obj_set_style_text_color(selector, lv_color_hex(0x9fc2df), 0);
+    lv_obj_set_style_bg_color(selector, lv_color_hex(kind == SELECT_SEND_RECV ? 0x4fb3ff : 0x66e0b8),
+                              LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_text_color(selector, lv_color_hex(0x0b1824), LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_text_color(selector, lv_color_hex(0x6f8ca6), LV_PART_ITEMS | LV_STATE_DISABLED);
+    lv_obj_add_event_cb(selector, on_change, LV_EVENT_VALUE_CHANGED, NULL);
+    return selector;
 }
 
 void example_lvgl_radio_scanner_update(const int16_t *values, uint16_t count,
                                        uint16_t active_channel, int16_t active_rssi,
                                        uint32_t sweep_count)
 {
-    if (s_ui_mode != EXAMPLE_UI_MODE_SCANNER || s_chart == NULL || s_rssi_series == NULL || values == NULL) {
+    if (s_ui_mode != EXAMPLE_UI_MODE_SCANNER || !s_chart || !s_rssi_series || !values) {
         return;
     }
 
-    /* Only update the one data point that changed. The full values[] array is used
-     * solely to compute peak — no need to rewrite all 64 chart points each call. */
-    if (active_channel < count) {
-        lv_chart_set_value_by_id(s_chart, s_rssi_series, active_channel, active_rssi);
-        lv_chart_refresh(s_chart);
+    uint8_t first, last;
+    uint16_t dwell_ms;
+    example_scanner_get_range(&first, &last, &dwell_ms);
+    if (last >= count || active_channel < first || active_channel > last ||
+        lv_chart_get_point_count(s_chart) != (first == last ? 2u : last - first + 1u)) {
+        return;
     }
 
-    int16_t max_rssi = values[0];
-    uint16_t max_channel = 0;
-
-    for (uint16_t i = 0; i < count; i++) {
+    /* Scale the chart to the chosen range. Show held peaks in the series and live RSSI above it. */
+    int32_t *points = lv_chart_get_y_array(s_chart, s_rssi_series);
+    if (!points) return;
+    int16_t max_rssi = INT16_MIN;
+    uint16_t max_channel = first;
+    for (uint16_t i = first; i <= last; i++) {
+        points[i - first] = values[i] == INT16_MIN ? LV_CHART_POINT_NONE : values[i];
         if (values[i] > max_rssi) {
             max_rssi = values[i];
             max_channel = i;
         }
     }
+    if (first == last) points[1] = points[0];
+    lv_chart_refresh(s_chart);
+    if (s_log_available != scan_log_available() || s_log_dropped != scan_log_dropped()) {
+        update_log_status();
+    }
 
     char status_text[96];
-    snprintf(status_text, sizeof(status_text),
-             "Sweep %lu   CH %u   RSSI %d dBm",
-             (unsigned long)sweep_count, active_channel, active_rssi);
+    if (active_rssi == INT16_MIN) {
+        snprintf(status_text, sizeof(status_text), "CH %u   RSSI unavailable", active_channel);
+    } else {
+        snprintf(status_text, sizeof(status_text), "CH %u   %d dBm   #%lu",
+                 active_channel, active_rssi, (unsigned long)sweep_count);
+    }
     lv_label_set_text(s_status_label, status_text);
 
     char summary_text[96];
-    snprintf(summary_text, sizeof(summary_text),
-             "Peak channel %u   Peak RSSI %d dBm",
-             max_channel, max_rssi);
-    lv_label_set_text(s_summary_label, summary_text);
+    if (max_rssi == INT16_MIN) {
+        lv_label_set_text(s_summary_label, "Peak   --");
+    } else {
+        snprintf(summary_text, sizeof(summary_text), "Peak   CH %u   %d dBm", max_channel, max_rssi);
+        lv_label_set_text(s_summary_label, summary_text);
+    }
 }
 
 static void example_lvgl_show_home(void)
 {
     lv_obj_t *scr = lv_screen_active();
     s_ui_mode = EXAMPLE_UI_MODE_HOME;
+    example_radio_set_ui_mode(EXAMPLE_UI_MODE_HOME);
     example_lvgl_prepare_root(scr);
 
     lv_obj_t *panel = example_lvgl_create_panel(scr);
@@ -238,22 +508,58 @@ static void example_lvgl_show_home(void)
     lv_obj_align(eyebrow, LV_ALIGN_TOP_LEFT, 0, 2);
 
     lv_obj_t *title = lv_label_create(panel);
-    lv_label_set_text(title, "Select Radio Mode");
-    lv_obj_set_style_text_color(title, lv_color_hex(0xf4f8fb), 0);
-    lv_obj_align_to(title, eyebrow, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 8);
+    const char *status = "No radios detected";
+    if (example_radio_available(2)) {
+        status = "R0 433 MHz   R1 915 MHz";
+    } else if (any_radio_available()) {
+        status = example_radio_available(0) ? "R0 only   433 MHz" : "R1 only   915 MHz";
+    }
+    lv_label_set_text(title, status);
+    lv_obj_set_style_text_color(title, lv_color_hex(any_radio_available() ? 0x9fc2df : 0xffb347), 0);
+    lv_obj_align_to(title, eyebrow, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 4);
 
     example_lvgl_create_mode_button(panel, "Scanner",
-                                    "View live RSSI sweep across channels 0-63.",
-                                    58, EXAMPLE_UI_MODE_SCANNER, lv_color_hex(0xffb347));
+                                    "Sweep channels, hold peaks and log to SD.",
+                                    46, EXAMPLE_UI_MODE_SCANNER, lv_color_hex(0xffb347));
     example_lvgl_create_mode_button(panel, "Send & Recv",
-                                    "Open packet test mode for TX and RX workflow.",
-                                    160, EXAMPLE_UI_MODE_SEND_RECV, lv_color_hex(0x66e0b8));
+                                    "Pick one TX radio. Listen on one or both.",
+                                    126, EXAMPLE_UI_MODE_SEND_RECV, lv_color_hex(0x66e0b8));
+    example_lvgl_create_mode_button(panel, "USB control",
+                                    "Run commands from a PC over USB.",
+                                    206, EXAMPLE_UI_MODE_PC, lv_color_hex(0x4fb3ff));
+}
 
-    lv_obj_t *footer = lv_label_create(panel);
-    lv_label_set_text(footer, "Touch a card to enter the selected mode.");
-    lv_obj_set_width(footer, 200);
-    lv_obj_set_style_text_color(footer, lv_color_hex(0x6f8ca6), 0);
-    lv_obj_align(footer, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+static void example_lvgl_show_pc(void)
+{
+    lv_obj_t *scr = lv_screen_active();
+    s_ui_mode = EXAMPLE_UI_MODE_PC;
+    example_radio_set_ui_mode(EXAMPLE_UI_MODE_PC);
+    example_lvgl_prepare_root(scr);
+    lv_obj_t *panel = example_lvgl_create_panel(scr);
+    example_lvgl_create_back_button(panel);
+
+    lv_obj_t *title = lv_label_create(panel);
+    lv_label_set_text(title, "USB control");
+    lv_obj_set_style_text_color(title, lv_color_hex(0xf4f8fb), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 0);
+
+    lv_obj_t *instructions = lv_label_create(panel);
+    lv_obj_set_width(instructions, 202);
+    lv_label_set_text(instructions, "Open the USB serial port.\nSend one command per line with CR or LF.");
+    lv_obj_set_style_text_color(instructions, lv_color_hex(0x9fc2df), 0);
+    lv_obj_align_to(instructions, title, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 22);
+
+    lv_obj_t *examples = lv_label_create(panel);
+    lv_label_set_text(examples, "HELP\nSTATUS\nSCAN 0 0 63 80 1\nRX 2 0\nSTOP");
+    lv_obj_set_style_text_color(examples, lv_color_hex(0x66e0b8), 0);
+    lv_obj_set_style_text_line_space(examples, 5, 0);
+    lv_obj_align_to(examples, instructions, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 14);
+
+    lv_obj_t *note = lv_label_create(panel);
+    lv_obj_set_width(note, 202);
+    lv_label_set_text(note, "Back stops USB control.");
+    lv_obj_set_style_text_color(note, lv_color_hex(0x9fc2df), 0);
+    lv_obj_align_to(note, examples, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 14);
 }
 
 static void example_lvgl_show_scanner(void)
@@ -272,39 +578,24 @@ static void example_lvgl_show_scanner(void)
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 0);
 
     s_status_label = lv_label_create(panel);
-    lv_label_set_text(s_status_label, "Sweep 0   CH 0   RSSI -130 dBm");
-    lv_obj_set_width(s_status_label, 200);
+    lv_label_set_text(s_status_label, "Scanning...");
+    lv_obj_set_size(s_status_label, 202, 16);
+    lv_label_set_long_mode(s_status_label, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_color(s_status_label, lv_color_hex(0x9fc2df), 0);
-    lv_obj_align_to(s_status_label, title, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 10);
+    lv_obj_align_to(s_status_label, title, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 16);
 
     s_summary_label = lv_label_create(panel);
-    lv_label_set_text(s_summary_label, "Peak channel 0   Peak RSSI -130 dBm");
+    lv_label_set_text(s_summary_label, "Peak   --");
     lv_obj_set_width(s_summary_label, 200);
     lv_obj_set_style_text_color(s_summary_label, lv_color_hex(0x66e0b8), 0);
     lv_obj_align_to(s_summary_label, s_status_label, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 6);
 
-    /* Radio selector: Radio 0 / Radio 1 */
-    static const char * const scanner_radio_map[] = {"Radio 0", "Radio 1", ""};
-    s_scanner_radio_btnmatrix = lv_btnmatrix_create(panel);
-    lv_obj_set_size(s_scanner_radio_btnmatrix, 204, 44);
-    lv_obj_align_to(s_scanner_radio_btnmatrix, s_summary_label, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 8);
-    lv_btnmatrix_set_map(s_scanner_radio_btnmatrix, scanner_radio_map);
-    lv_btnmatrix_set_btn_ctrl(s_scanner_radio_btnmatrix, 0, LV_BTNMATRIX_CTRL_CHECKABLE);
-    lv_btnmatrix_set_btn_ctrl(s_scanner_radio_btnmatrix, 1, LV_BTNMATRIX_CTRL_CHECKABLE);
-    lv_btnmatrix_set_one_checked(s_scanner_radio_btnmatrix, true);
-    lv_btnmatrix_set_btn_ctrl(s_scanner_radio_btnmatrix, (uint16_t)example_radio_get_scanner_radio(),
-                              LV_BTNMATRIX_CTRL_CHECKED);
-    lv_obj_set_style_bg_color(s_scanner_radio_btnmatrix, lv_color_hex(0x0b1824), 0);
-    lv_obj_set_style_border_color(s_scanner_radio_btnmatrix, lv_color_hex(0x27465e), 0);
-    lv_obj_set_style_text_color(s_scanner_radio_btnmatrix, lv_color_hex(0x9fc2df), 0);
-    lv_obj_set_style_bg_color(s_scanner_radio_btnmatrix, lv_color_hex(0x66e0b8), LV_PART_ITEMS | LV_STATE_CHECKED);
-    lv_obj_set_style_text_color(s_scanner_radio_btnmatrix, lv_color_hex(0x0b1824), LV_PART_ITEMS | LV_STATE_CHECKED);
-    lv_obj_add_event_cb(s_scanner_radio_btnmatrix, example_lvgl_scanner_radio_event_cb,
-                        LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_t *selector = example_lvgl_radio_selector(panel, s_summary_label, SELECT_SCANNER);
 
     s_chart = lv_chart_create(panel);
-    lv_obj_set_size(s_chart, 204, 188);
-    lv_obj_align_to(s_chart, s_summary_label, LV_ALIGN_OUT_BOTTOM_MID, 0, 52);
+    lv_obj_set_size(s_chart, 202, 100);
+    lv_obj_align_to(s_chart, selector, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 4);
+    lv_obj_set_style_pad_all(s_chart, 5, 0);
     lv_obj_set_style_radius(s_chart, 10, 0);
     lv_obj_set_style_border_width(s_chart, 1, 0);
     lv_obj_set_style_border_color(s_chart, lv_color_hex(0x27465e), 0);
@@ -312,22 +603,16 @@ static void example_lvgl_show_scanner(void)
     lv_obj_set_style_line_color(s_chart, lv_color_hex(0x1d3446), LV_PART_MAIN);
     lv_obj_set_style_line_width(s_chart, 1, LV_PART_MAIN);
     lv_chart_set_type(s_chart, LV_CHART_TYPE_LINE);
-    lv_chart_set_point_count(s_chart, 64);
     lv_chart_set_div_line_count(s_chart, 5, 8);
     lv_chart_set_range(s_chart, LV_CHART_AXIS_PRIMARY_Y, -130, -20);
     s_rssi_series = lv_chart_add_series(s_chart, lv_color_hex(0xffb347), LV_CHART_AXIS_PRIMARY_Y);
-    example_lvgl_radio_scanner_set_defaults(64);
-
-    lv_obj_t *hint = lv_label_create(panel);
-    lv_label_set_text(hint, "Channel 0-63   Refresh on every sampled channel");
-    lv_obj_set_width(hint, 200);
-    lv_obj_set_style_text_color(hint, lv_color_hex(0x6f8ca6), 0);
-    lv_obj_align_to(hint, s_chart, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 8);
+    create_scan_controls(panel);
+    example_lvgl_reset_scanner();
 }
 
 void example_lvgl_send_recv_update(uint16_t channel, int16_t rssi,
                                    uint32_t tx_bytes, uint32_t rx_bytes,
-                                   bool usb_ok)
+                                   bool usb_ok, uint32_t dropped)
 {
     if (s_ui_mode != EXAMPLE_UI_MODE_SEND_RECV) {
         return;
@@ -340,26 +625,7 @@ void example_lvgl_send_recv_update(uint16_t channel, int16_t rssi,
         lv_label_set_text(s_send_recv_channel_value_label, ch_text);
     }
 
-    /* RSSI label with dynamic colour: green >= -70, yellow >= -85, red < -85 */
-    if (s_send_recv_rssi_label != NULL) {
-        char rssi_text[20];
-        snprintf(rssi_text, sizeof(rssi_text), "%d dBm", rssi);
-        lv_label_set_text(s_send_recv_rssi_label, rssi_text);
-        lv_color_t rssi_color;
-        if (rssi >= -70) {
-            rssi_color = lv_color_hex(0x66e0b8);
-        } else if (rssi >= -85) {
-            rssi_color = lv_color_hex(0xffb347);
-        } else {
-            rssi_color = lv_color_hex(0xff5555);
-        }
-        lv_obj_set_style_text_color(s_send_recv_rssi_label, rssi_color, 0);
-    }
-
-    /* RSSI bar */
-    if (s_send_recv_rssi_bar != NULL) {
-        lv_bar_set_value(s_send_recv_rssi_bar, rssi, LV_ANIM_OFF);
-    }
+    example_lvgl_show_rssi(rssi);
 
     /* TX / RX byte counters */
     if (s_send_recv_tx_label != NULL) {
@@ -380,16 +646,22 @@ void example_lvgl_send_recv_update(uint16_t channel, int16_t rssi,
         }
         lv_label_set_text(s_send_recv_rx_label, rx_text);
     }
+    if (s_send_recv_drop_label != NULL) {
+        char drop_text[32];
+        snprintf(drop_text, sizeof(drop_text), "Dropped   %lu B", (unsigned long)dropped);
+        lv_label_set_text(s_send_recv_drop_label, drop_text);
+        lv_obj_set_style_text_color(s_send_recv_drop_label, lv_color_hex(dropped ? 0xff5555 : 0x9fc2df), 0);
+    }
 
     /* USB status dot + text */
+    bool locked = radio_app_usb_locked();
+    lv_color_t usb_color = lv_color_hex(locked ? 0xffb347 : usb_ok ? 0x66e0b8 : 0xff5555);
     if (s_send_recv_usb_dot != NULL) {
-        lv_obj_set_style_bg_color(s_send_recv_usb_dot,
-                                  usb_ok ? lv_color_hex(0x66e0b8) : lv_color_hex(0xff5555), 0);
+        lv_obj_set_style_bg_color(s_send_recv_usb_dot, usb_color, 0);
     }
     if (s_send_recv_usb_label != NULL) {
-        lv_label_set_text(s_send_recv_usb_label, usb_ok ? "USB Connected" : "USB No Link");
-        lv_obj_set_style_text_color(s_send_recv_usb_label,
-                                    usb_ok ? lv_color_hex(0x66e0b8) : lv_color_hex(0xff5555), 0);
+        lv_label_set_text(s_send_recv_usb_label, locked ? "Reopen port" : usb_ok ? "USB ready" : "USB No Link");
+        lv_obj_set_style_text_color(s_send_recv_usb_label, usb_color, 0);
     }
 }
 
@@ -411,8 +683,8 @@ static void example_lvgl_show_send_recv(void)
 
     /* ---- USB status row: dot + label ---- */
     lv_obj_t *usb_row = lv_obj_create(panel);
-    lv_obj_set_size(usb_row, 204, 22);
-    lv_obj_align_to(usb_row, title, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 6);
+    lv_obj_set_size(usb_row, 128, 18);
+    lv_obj_align_to(usb_row, title, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 2);
     lv_obj_set_style_bg_opa(usb_row, LV_OPA_0, 0);
     lv_obj_set_style_border_width(usb_row, 0, 0);
     lv_obj_set_style_pad_all(usb_row, 0, 0);
@@ -430,38 +702,22 @@ static void example_lvgl_show_send_recv(void)
     lv_obj_set_style_text_color(s_send_recv_usb_label, lv_color_hex(0xff5555), 0);
     lv_obj_align(s_send_recv_usb_label, LV_ALIGN_LEFT_MID, 16, 0);
 
-    /* ---- Radio selector: R0 / R1 / Div ---- */
-    static const char * const send_recv_radio_map[] = {"R0", "R1", "Div", ""};
-    s_send_recv_radio_btnmatrix = lv_btnmatrix_create(panel);
-    lv_obj_set_size(s_send_recv_radio_btnmatrix, 204, 44);
-    lv_obj_align_to(s_send_recv_radio_btnmatrix, usb_row, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 6);
-    lv_btnmatrix_set_map(s_send_recv_radio_btnmatrix, send_recv_radio_map);
-    for (uint8_t i = 0; i < 3; i++) {
-        lv_btnmatrix_set_btn_ctrl(s_send_recv_radio_btnmatrix, i, LV_BTNMATRIX_CTRL_CHECKABLE);
-    }
-    lv_btnmatrix_set_one_checked(s_send_recv_radio_btnmatrix, true);
-    lv_btnmatrix_set_btn_ctrl(s_send_recv_radio_btnmatrix,
-                              (uint16_t)example_radio_get_send_recv_radio(),
-                              LV_BTNMATRIX_CTRL_CHECKED);
-    lv_obj_set_style_bg_color(s_send_recv_radio_btnmatrix, lv_color_hex(0x0b1824), 0);
-    lv_obj_set_style_border_color(s_send_recv_radio_btnmatrix, lv_color_hex(0x27465e), 0);
-    lv_obj_set_style_text_color(s_send_recv_radio_btnmatrix, lv_color_hex(0x9fc2df), 0);
-    lv_obj_set_style_bg_color(s_send_recv_radio_btnmatrix, lv_color_hex(0x4fb3ff),
-                              LV_PART_ITEMS | LV_STATE_CHECKED);
-    lv_obj_set_style_text_color(s_send_recv_radio_btnmatrix, lv_color_hex(0x0b1824),
-                                LV_PART_ITEMS | LV_STATE_CHECKED);
-    lv_obj_add_event_cb(s_send_recv_radio_btnmatrix, example_lvgl_send_recv_radio_event_cb,
-                        LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_t *selector = example_lvgl_radio_selector(panel, usb_row, SELECT_SEND_RECV);
+    s_dual_tx_selector = example_lvgl_radio_selector(panel, selector, SELECT_DUAL_TX);
+    s_send_recv_radio_hint = lv_label_create(panel);
+    lv_obj_set_width(s_send_recv_radio_hint, 202);
+    lv_obj_set_style_text_color(s_send_recv_radio_hint, lv_color_hex(0x9fc2df), 0);
+    lv_obj_align_to(s_send_recv_radio_hint, selector, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 16);
 
     /* ---- Channel card ---- */
     lv_obj_t *channel_card = lv_obj_create(panel);
-    lv_obj_set_size(channel_card, 204, 76);
-    lv_obj_align_to(channel_card, s_send_recv_radio_btnmatrix, LV_ALIGN_OUT_BOTTOM_MID, 0, 4);
+    lv_obj_set_size(channel_card, 202, 50);
+    lv_obj_align_to(channel_card, s_dual_tx_selector, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 4);
     lv_obj_set_style_radius(channel_card, 14, 0);
     lv_obj_set_style_bg_color(channel_card, lv_color_hex(0x12283a), 0);
     lv_obj_set_style_border_width(channel_card, 1, 0);
     lv_obj_set_style_border_color(channel_card, lv_color_hex(0x66e0b8), 0);
-    lv_obj_set_style_pad_all(channel_card, 8, 0);
+    lv_obj_set_style_pad_all(channel_card, 5, 0);
     lv_obj_clear_flag(channel_card, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *channel_title = lv_label_create(channel_card);
@@ -475,8 +731,8 @@ static void example_lvgl_show_send_recv(void)
     lv_obj_align(s_send_recv_channel_value_label, LV_ALIGN_TOP_RIGHT, 0, 0);
 
     lv_obj_t *channel_slider = lv_slider_create(channel_card);
-    lv_obj_set_size(channel_slider, 186, 14);
-    lv_obj_align(channel_slider, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_size(channel_slider, 166, 12);
+    lv_obj_align(channel_slider, LV_ALIGN_BOTTOM_MID, 0, -4);
     lv_slider_set_range(channel_slider, 0, 63);
     lv_slider_set_value(channel_slider, example_radio_get_send_recv_channel(), LV_ANIM_OFF);
     lv_obj_add_event_cb(channel_slider, example_lvgl_send_recv_channel_event_cb,
@@ -484,27 +740,27 @@ static void example_lvgl_show_send_recv(void)
 
     /* ---- RSSI card ---- */
     lv_obj_t *rssi_card = lv_obj_create(panel);
-    lv_obj_set_size(rssi_card, 204, 68);
-    lv_obj_align_to(rssi_card, channel_card, LV_ALIGN_OUT_BOTTOM_MID, 0, 6);
+    lv_obj_set_size(rssi_card, 202, 42);
+    lv_obj_align_to(rssi_card, channel_card, LV_ALIGN_OUT_BOTTOM_MID, 0, 4);
     lv_obj_set_style_radius(rssi_card, 14, 0);
     lv_obj_set_style_bg_color(rssi_card, lv_color_hex(0x12283a), 0);
     lv_obj_set_style_border_width(rssi_card, 1, 0);
     lv_obj_set_style_border_color(rssi_card, lv_color_hex(0xffb347), 0);
-    lv_obj_set_style_pad_all(rssi_card, 8, 0);
+    lv_obj_set_style_pad_all(rssi_card, 5, 0);
     lv_obj_clear_flag(rssi_card, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *rssi_title = lv_label_create(rssi_card);
-    lv_label_set_text(rssi_title, "Signal");
-    lv_obj_set_style_text_color(rssi_title, lv_color_hex(0x9fc2df), 0);
-    lv_obj_align(rssi_title, LV_ALIGN_TOP_LEFT, 0, 0);
+    s_send_recv_rssi_title = lv_label_create(rssi_card);
+    lv_obj_set_style_text_color(s_send_recv_rssi_title, lv_color_hex(0x9fc2df), 0);
+    lv_obj_align(s_send_recv_rssi_title, LV_ALIGN_TOP_LEFT, 0, 0);
+    example_lvgl_update_radio_hint();
 
     s_send_recv_rssi_label = lv_label_create(rssi_card);
-    lv_label_set_text(s_send_recv_rssi_label, "-130 dBm");
+    lv_label_set_text(s_send_recv_rssi_label, "-- dBm");
     lv_obj_set_style_text_color(s_send_recv_rssi_label, lv_color_hex(0xff5555), 0);
     lv_obj_align(s_send_recv_rssi_label, LV_ALIGN_TOP_RIGHT, 0, 0);
 
     s_send_recv_rssi_bar = lv_bar_create(rssi_card);
-    lv_obj_set_size(s_send_recv_rssi_bar, 186, 14);
+    lv_obj_set_size(s_send_recv_rssi_bar, 186, 10);
     lv_obj_align(s_send_recv_rssi_bar, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_bar_set_range(s_send_recv_rssi_bar, -130, -30);
     lv_bar_set_value(s_send_recv_rssi_bar, -130, LV_ANIM_OFF);
@@ -515,13 +771,13 @@ static void example_lvgl_show_send_recv(void)
 
     /* ---- TX / RX stats card ---- */
     lv_obj_t *stats_card = lv_obj_create(panel);
-    lv_obj_set_size(stats_card, 204, 62);
-    lv_obj_align_to(stats_card, rssi_card, LV_ALIGN_OUT_BOTTOM_MID, 0, 8);
+    lv_obj_set_size(stats_card, 202, 62);
+    lv_obj_align_to(stats_card, rssi_card, LV_ALIGN_OUT_BOTTOM_MID, 0, 4);
     lv_obj_set_style_radius(stats_card, 14, 0);
     lv_obj_set_style_bg_color(stats_card, lv_color_hex(0x12283a), 0);
     lv_obj_set_style_border_width(stats_card, 1, 0);
     lv_obj_set_style_border_color(stats_card, lv_color_hex(0x4fb3ff), 0);
-    lv_obj_set_style_pad_all(stats_card, 8, 0);
+    lv_obj_set_style_pad_all(stats_card, 5, 0);
     lv_obj_clear_flag(stats_card, LV_OBJ_FLAG_SCROLLABLE);
 
     /* TX label — top row, full width */
@@ -530,13 +786,16 @@ static void example_lvgl_show_send_recv(void)
     lv_obj_set_style_text_color(s_send_recv_tx_label, lv_color_hex(0x66e0b8), 0);
     lv_obj_align(s_send_recv_tx_label, LV_ALIGN_TOP_LEFT, 0, 0);
 
-    /* RX label — bottom row, full width */
+    /* RX label — middle row, full width */
     s_send_recv_rx_label = lv_label_create(stats_card);
     lv_label_set_text(s_send_recv_rx_label, LV_SYMBOL_DOWN "  RX   0 B");
     lv_obj_set_style_text_color(s_send_recv_rx_label, lv_color_hex(0xffb347), 0);
-    lv_obj_align(s_send_recv_rx_label, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    lv_obj_align(s_send_recv_rx_label, LV_ALIGN_LEFT_MID, 0, 0);
 
-    example_lvgl_send_recv_update(example_radio_get_send_recv_channel(), -130, 0, 0, false);
+    s_send_recv_drop_label = lv_label_create(stats_card);
+    lv_obj_align(s_send_recv_drop_label, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+
+    example_lvgl_send_recv_update(example_radio_get_send_recv_channel(), INT16_MIN, 0, 0, false, 0);
 }
 
 void example_lvgl_demo_ui(lv_disp_t *disp)

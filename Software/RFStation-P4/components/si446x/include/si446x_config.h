@@ -8,6 +8,8 @@
 #ifndef SI446X_CONFIG_H_
 #define SI446X_CONFIG_H_
 
+#include <stddef.h>
+#include <stdint.h>
 #include "driver/spi_master.h"
 #include "driver/gpio.h"
 
@@ -44,6 +46,7 @@ typedef struct {
      * Set to NULL to use the default config compiled into the library (radio_config.h).
      */
     const uint8_t *rf_config;
+    size_t rf_config_size;          ///< Required for custom profiles, including the zero terminator
 } si446x_config_t;
 
 // If other tasks communicate with SPI devices while inside an interrupt then set this to 1
@@ -54,9 +57,6 @@ typedef struct {
 
 // Mode to enter when radio is idle
 #define SI446X_IDLE_MODE        SI446X_STATE_READY
-
-// To use variable length packets set this to 0
-#define SI446X_FIXED_LENGTH     0
 
 // Enable interrupt-driven operation (1 = use IRQ pin, 0 = polling)
 #define SI446X_INTERRUPTS       0

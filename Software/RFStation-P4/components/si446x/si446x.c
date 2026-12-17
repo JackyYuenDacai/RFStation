@@ -5,9 +5,11 @@
  * Original License: GNU GPL v3
  */
 
-#include <string.h>
+#include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -18,667 +20,656 @@
 #include "esp_rom_sys.h"
 
 #include "si446x.h"
-#include "si446x_config.h"
 #include "si446x_defs.h"
 #include "radio_config.h"
 
 static const char *TAG = "si446x";
-
-#define IDLE_STATE      SI446X_IDLE_MODE
-#define MAX_PACKET_LEN  SI446X_MAX_PACKET_LEN
-
-#define IRQ_PACKET  0
-#define IRQ_MODEM   1
-#define IRQ_CHIP    2
-
-#define rssi_dBm(val) ((val / 2) - 134)
-
-// ---- Delay helpers ----
-#define delay_ms(ms)    vTaskDelay(pdMS_TO_TICKS(ms))
-#define delay_us(us)    esp_rom_delay_us(us)
-
-// ---- Per-device state struct ----
-typedef struct si446x_dev_s {
-    spi_device_handle_t  spi_dev;
-    int                  pin_sdn;
-    int                  pin_irq;
-    int                  pin_cs;
-    SemaphoreHandle_t    mutex;
-    volatile uint8_t     enabledInterrupts[3];
-
-    /* Callbacks */
-    void (*cb_rxcomplete)(si446x_handle_t dev, uint8_t length, int16_t rssi, void *user_data);
-    void (*cb_rxinvalid )(si446x_handle_t dev, int16_t rssi,             void *user_data);
-    void (*cb_sent      )(si446x_handle_t dev,                           void *user_data);
-    void (*cb_rxbegin   )(si446x_handle_t dev, int16_t rssi,             void *user_data);
-    void (*cb_wut       )(si446x_handle_t dev,                           void *user_data);
-    void (*cb_lowbatt   )(si446x_handle_t dev,                           void *user_data);
-    void (*cb_cmdtimeout)(si446x_handle_t dev,                           void *user_data);
-    void *user_data;
-    const uint8_t *rf_config;   ///< per-instance config array; NULL = use default
-} si446x_dev_t;
-
 static const uint8_t config_data[] = RADIO_CONFIGURATION_DATA_ARRAY;
 
-// ---- CS helpers ----
-static inline void cs_low (si446x_dev_t *dev) { gpio_set_level(dev->pin_cs, 0); }
-static inline void cs_high(si446x_dev_t *dev) { gpio_set_level(dev->pin_cs, 1); }
+#define IDLE_STATE SI446X_IDLE_MODE
+#define CHIP_ERRORS ((1u << SI446X_CMD_ERROR_PEND) | (1u << SI446X_FIFO_ERROR_PEND))
+#define MAX_CMD_LENGTH 16
+#define CTS_TIMEOUT_MS 100
+// Even the longest 10 ksymbol/s frame takes under 60 ms with these profiles.
+#define PACKET_TIMEOUT_TICKS pdMS_TO_TICKS(250)
 
-// ---- Internal SPI communication ----
-static uint8_t raw_spi_transfer(si446x_dev_t *dev, uint8_t data)
+typedef struct si446x_dev_s {
+    si446x_config_t config;
+    spi_device_handle_t spi_dev;
+    SemaphoreHandle_t mutex;
+    bool owns_bus;
+    uint16_t callbacks;
+    bool tx_pending;
+    bool rx_started;
+    TickType_t tx_start;
+    TickType_t rx_start;
+    uint8_t payload_remaining;
+    uint8_t fixed_len;
+    bool profile_dirty;
+} si446x_dev_t;
+
+// Callbacks may read the FIFO and re-arm the same device synchronously.
+static bool lock(si446x_dev_t *dev)
+{
+    return dev && dev->mutex && xSemaphoreTakeRecursive(dev->mutex, portMAX_DELAY) == pdTRUE;
+}
+
+static void unlock(si446x_dev_t *dev)
+{
+    xSemaphoreGiveRecursive(dev->mutex);
+}
+
+static bool transferByte(si446x_dev_t *dev, uint8_t tx, uint8_t *rx)
 {
     spi_transaction_t t = {
         .flags = SPI_TRANS_USE_RXDATA | SPI_TRANS_USE_TXDATA,
         .length = 8,
     };
-    t.tx_data[0] = data;
-    spi_device_polling_transmit(dev->spi_dev, &t);
-    return t.rx_data[0];
+    t.tx_data[0] = tx;
+    if (spi_device_polling_transmit(dev->spi_dev, &t) != ESP_OK) return false;
+    if (rx) *rx = t.rx_data[0];
+    return true;
 }
 
-static void raw_spi_transfer_nr(si446x_dev_t *dev, uint8_t data)
+// Keep CS asserted over a command and its immediate data, including the
+// conditional response following CTS. Always release the bus after an error.
+static bool exchange(si446x_dev_t *dev, const uint8_t *tx, size_t tx_len,
+                     uint8_t *rx, size_t rx_len)
 {
-    raw_spi_transfer(dev, data);
-}
-
-// ---- Core communication functions ----
-static uint8_t getResponse(si446x_dev_t *dev, void *buff, uint8_t len)
-{
-    uint8_t cts = 0;
-    uint8_t cts_val = 0;
-
-    spi_device_acquire_bus(dev->spi_dev, portMAX_DELAY);
-    cs_low(dev);
-
-    raw_spi_transfer_nr(dev, SI446X_CMD_READ_CMD_BUFF);
-    cts_val = raw_spi_transfer(dev, 0xFF);
-    cts = (cts_val == 0xFF);
-
-    if (cts) {
-        for (uint8_t i = 0; i < len; i++)
-            ((uint8_t *)buff)[i] = raw_spi_transfer(dev, 0xFF);
+    if (spi_device_acquire_bus(dev->spi_dev, portMAX_DELAY) != ESP_OK) return false;
+    bool ok = gpio_set_level(dev->config.pin_cs, 0) == ESP_OK;
+    for (size_t i = 0; ok && i < tx_len; ++i) {
+        ok = transferByte(dev, tx[i], NULL);
     }
-
-    cs_high(dev);
+    for (size_t i = 0; ok && i < rx_len; ++i) {
+        ok = transferByte(dev, 0xFF, &rx[i]);
+        if (ok && tx[0] == SI446X_CMD_READ_CMD_BUFF && i == 0 && rx[0] != 0xFF) break;
+    }
+    if (gpio_set_level(dev->config.pin_cs, 1) != ESP_OK) ok = false;
     spi_device_release_bus(dev->spi_dev);
-
-    static uint8_t first_log = 1;
-    if (first_log) {
-        ESP_LOGI(TAG, "SPI CTS response: 0x%02X (expect 0xFF)", cts_val);
-        first_log = 0;
-    }
-
-    return cts;
+    return ok;
 }
 
-static uint8_t waitForResponse(si446x_dev_t *dev, void *out, uint8_t outLen, uint8_t useTimeout)
+static bool waitForResponse(si446x_dev_t *dev, void *out, uint8_t len)
 {
-    uint16_t timeout = 4000;
-    while (!getResponse(dev, out, outLen)) {
-        delay_ms(1);
-        if (useTimeout && !--timeout) {
-            ESP_LOGW(TAG, "CTS timeout");
-            if (dev->cb_cmdtimeout) dev->cb_cmdtimeout((si446x_handle_t)dev, dev->user_data);
-            return 0;
+    const uint8_t cmd = SI446X_CMD_READ_CMD_BUFF;
+    uint8_t reply[MAX_CMD_LENGTH + 1];
+    if (len > MAX_CMD_LENGTH) return false;
+    // Most commands take only a few microseconds. After a few fast polls yield
+    // to FreeRTOS, including for POWER_UP and IRCAL, with a finite retry budget.
+    for (unsigned i = 0; i < 4u + pdMS_TO_TICKS(CTS_TIMEOUT_MS); ++i) {
+        if (!exchange(dev, &cmd, 1, reply, len + 1)) return false;
+        if (reply[0] == 0xFF) {
+            if (len) memcpy(out, &reply[1], len);
+            return true;
         }
+        if (i < 4) esp_rom_delay_us(10);
+        else vTaskDelay(1);
     }
-    return 1;
+    ESP_LOGW(TAG, "CTS timeout on CS %d", dev->config.pin_cs);
+    if (dev->config.cb_cmdtimeout) dev->config.cb_cmdtimeout(dev, dev->config.user_data);
+    return false;
 }
 
-static void doAPI(si446x_dev_t *dev, void *data, uint8_t len, void *out, uint8_t outLen)
+static bool doAPI(si446x_dev_t *dev, const uint8_t *data, uint8_t len, void *out, uint8_t out_len)
 {
-    if (waitForResponse(dev, NULL, 0, 1)) {
-        spi_device_acquire_bus(dev->spi_dev, portMAX_DELAY);
-        cs_low(dev);
-
-        for (uint8_t i = 0; i < len; i++)
-            raw_spi_transfer_nr(dev, ((uint8_t *)data)[i]);
-
-        cs_high(dev);
-        spi_device_release_bus(dev->spi_dev);
-
-        if (((uint8_t *)data)[0] == SI446X_CMD_IRCAL)
-            waitForResponse(dev, NULL, 0, 0);
-        else if (out != NULL)
-            waitForResponse(dev, out, outLen, 1);
+    if (!waitForResponse(dev, NULL, 0) || !exchange(dev, data, len, NULL, 0)) return false;
+    // Reading CTS immediately after SLEEP would wake the device.
+    if (data[0] == SI446X_CMD_CHANGE_STATE && len == 2 && data[1] == SI446X_STATE_SLEEP) {
+        return true;
     }
+    return waitForResponse(dev, out, out_len);
 }
 
-static void setProperties(si446x_dev_t *dev, uint16_t prop, void *values, uint8_t len)
+static bool setProperties(si446x_dev_t *dev, uint16_t prop, const uint8_t *values, uint8_t len)
 {
-    uint8_t data[16] = {
-        SI446X_CMD_SET_PROPERTY,
-        (uint8_t)(prop >> 8),
-        len,
-        (uint8_t)prop
+    uint8_t data[MAX_CMD_LENGTH] = {
+        SI446X_CMD_SET_PROPERTY, (uint8_t)(prop >> 8), len, (uint8_t)prop
     };
+    if (len > sizeof(data) - 4) return false;
     memcpy(data + 4, values, len);
-    doAPI(dev, data, len + 4, NULL, 0);
+    return doAPI(dev, data, len + 4, NULL, 0);
 }
 
-static inline void setProperty(si446x_dev_t *dev, uint16_t prop, uint8_t value)
+static bool setProperty(si446x_dev_t *dev, uint16_t prop, uint8_t value)
 {
-    setProperties(dev, prop, &value, 1);
+    return setProperties(dev, prop, &value, 1);
 }
 
-static void getProperties(si446x_dev_t *dev, uint16_t prop, void *values, uint8_t len)
+static bool getProperties(si446x_dev_t *dev, uint16_t prop, void *values, uint8_t len)
 {
-    uint8_t data[] = {
-        SI446X_CMD_GET_PROPERTY,
-        (uint8_t)(prop >> 8),
-        len,
-        (uint8_t)prop
+    const uint8_t cmd[] = {
+        SI446X_CMD_GET_PROPERTY, (uint8_t)(prop >> 8), len, (uint8_t)prop
     };
-    doAPI(dev, data, sizeof(data), values, len);
+    return doAPI(dev, cmd, sizeof(cmd), values, len);
 }
 
-static inline uint8_t getProperty(si446x_dev_t *dev, uint16_t prop)
+static int16_t rssi_dBm(uint8_t value)
 {
-    uint8_t val;
-    getProperties(dev, prop, &val, 1);
-    return val;
-}
-
-static uint16_t getADC(si446x_dev_t *dev, uint8_t adc_en, uint8_t adc_cfg, uint8_t part)
-{
-    uint8_t data[6] = {
-        SI446X_CMD_GET_ADC_READING,
-        adc_en,
-        adc_cfg
-    };
-    doAPI(dev, data, 3, data, 6);
-    return (data[part] << 8 | data[part + 1]);
-}
-
-static uint8_t getFRR(si446x_dev_t *dev, uint8_t reg)
-{
-    uint8_t frr = 0;
-
-    spi_device_acquire_bus(dev->spi_dev, portMAX_DELAY);
-    cs_low(dev);
-    raw_spi_transfer_nr(dev, reg);
-    frr = raw_spi_transfer(dev, 0xFF);
-    cs_high(dev);
-    spi_device_release_bus(dev->spi_dev);
-
-    return frr;
-}
-
-static int16_t getLatchedRSSI(si446x_dev_t *dev)
-{
-    return rssi_dBm(getFRR(dev, SI446X_CMD_READ_FRR_A));
+    return value / 2 - 134;
 }
 
 static si446x_state_t getState(si446x_dev_t *dev)
 {
-    uint8_t state = getFRR(dev, SI446X_CMD_READ_FRR_B);
-    if      (state == SI446X_STATE_TX_TUNE) state = SI446X_STATE_TX;
-    else if (state == SI446X_STATE_RX_TUNE) state = SI446X_STATE_RX;
-    else if (state == SI446X_STATE_READY2 ) state = SI446X_STATE_READY;
+    const uint8_t cmd = SI446X_CMD_READ_FRR_B;
+    uint8_t state;
+    if (!exchange(dev, &cmd, 1, &state, 1) || state > SI446X_STATE_RX) {
+        return SI446X_STATE_NOCHANGE;
+    }
+    if (state == SI446X_STATE_TX_TUNE) return SI446X_STATE_TX;
+    if (state == SI446X_STATE_RX_TUNE) return SI446X_STATE_RX;
+    if (state == SI446X_STATE_READY2) return SI446X_STATE_READY;
     return (si446x_state_t)state;
 }
 
-static void setState(si446x_dev_t *dev, si446x_state_t newState)
+static bool setState(si446x_dev_t *dev, si446x_state_t newState)
 {
-    uint8_t data[] = { SI446X_CMD_CHANGE_STATE, newState };
-    doAPI(dev, data, sizeof(data), NULL, 0);
+    const uint8_t data[] = { SI446X_CMD_CHANGE_STATE, newState };
+    return doAPI(dev, data, sizeof(data), NULL, 0);
 }
 
-static void clearFIFO(si446x_dev_t *dev)
+static bool readInterrupts(si446x_dev_t *dev, uint8_t status[8])
 {
-    static const uint8_t clearFifo[] = {
-        SI446X_CMD_FIFO_INFO,
-        SI446X_FIFO_CLEAR_RX | SI446X_FIFO_CLEAR_TX
-    };
-    doAPI(dev, (uint8_t *)clearFifo, sizeof(clearFifo), NULL, 0);
-}
-
-static void interrupt_dev(si446x_dev_t *dev, void *buff)
-{
-    uint8_t data = SI446X_CMD_GET_INT_STATUS;
-    doAPI(dev, &data, sizeof(data), buff, 8);
-}
-
-static void interrupt2(si446x_dev_t *dev, void *buff,
-                       uint8_t clearPH, uint8_t clearMODEM, uint8_t clearCHIP)
-{
-    uint8_t data[] = {
-        SI446X_CMD_GET_INT_STATUS,
-        clearPH,
-        clearMODEM,
-        clearCHIP
-    };
-    doAPI(dev, data, sizeof(data), buff, 8);
-}
-
-static void resetDevice(si446x_dev_t *dev)
-{
-    if (dev->pin_sdn >= 0) {
-        gpio_set_level(dev->pin_sdn, 1);
-        delay_ms(50);
-        gpio_set_level(dev->pin_sdn, 0);
-        delay_ms(50);
+    // Zeroes clear the pending bits after reading them.
+    const uint8_t cmd[] = { SI446X_CMD_GET_INT_STATUS, 0, 0, 0 };
+    if (!doAPI(dev, cmd, sizeof(cmd), status, 8)) return false;
+    if (status[6] & CHIP_ERRORS) {
+        ESP_LOGW(TAG, "Si446x command or FIFO error on CS %d (0x%02x)",
+                 dev->config.pin_cs, status[6]);
+        return false;
     }
+    return true;
 }
 
-static void applyStartupConfig(si446x_dev_t *dev)
+static bool applyStartupConfig(si446x_dev_t *dev, const uint8_t *cfg, size_t size)
 {
-    const uint8_t *cfg = dev->rf_config ? dev->rf_config : config_data;
-    /* Walk the length-prefixed command list until a zero-length terminator */
-    uint8_t buff[17];
-    for (uint16_t i = 0; cfg[i] != 0; ) {
-        uint8_t cmd_len = cfg[i];
-        memcpy(buff, &cfg[i], cmd_len + 1u);
-        doAPI(dev, &buff[1], buff[0], NULL, 0);
-        i += cmd_len + 1u;
+    // A WDS profile starts with POWER_UP and ends in a zero length byte.
+    if (size < 9 || cfg[0] != 7 || cfg[1] != SI446X_CMD_POWER_UP) return false;
+    for (size_t i = 0; i < size; ) {
+        uint8_t len = cfg[i++];
+        if (!len) return i == size;
+        if (len > MAX_CMD_LENGTH || len > size - i) return false;
+        if (!doAPI(dev, &cfg[i], len, NULL, 0)) return false;
+        i += len;
     }
+    return false;
 }
 
-// ---- Public API ----
+static bool configurePins(const si446x_config_t *config)
+{
+    if (config->pin_cs < 0 || config->pin_cs >= 64 ||
+        config->pin_sdn >= 64 || config->pin_irq >= 64) return false;
+
+    gpio_config_t gpio = {
+        .pin_bit_mask = 1ULL << config->pin_cs,
+        .mode = GPIO_MODE_OUTPUT,
+    };
+    if (gpio_config(&gpio) != ESP_OK || gpio_set_level(config->pin_cs, 1) != ESP_OK) return false;
+
+    if (config->pin_sdn >= 0) {
+        gpio.pin_bit_mask = 1ULL << config->pin_sdn;
+        if (gpio_config(&gpio) != ESP_OK || gpio_set_level(config->pin_sdn, 1) != ESP_OK) return false;
+        vTaskDelay(pdMS_TO_TICKS(50));
+        if (gpio_set_level(config->pin_sdn, 0) != ESP_OK) return false;
+    }
+    if (config->pin_irq >= 0) {
+        gpio.pin_bit_mask = 1ULL << config->pin_irq;
+        gpio.mode = GPIO_MODE_INPUT;
+        gpio.pull_up_en = GPIO_PULLUP_ENABLE;
+        if (gpio_config(&gpio) != ESP_OK) return false;
+    }
+    return true;
+}
 
 si446x_handle_t Si446x_init(const si446x_config_t *config)
 {
-    si446x_dev_t *dev = calloc(1, sizeof(si446x_dev_t));
-    if (!dev) {
-        ESP_LOGE(TAG, "Out of memory");
-        return NULL;
-    }
+    if (!config || config->spi_clock_speed_hz > 10000000 ||
+        (config->rf_config && !config->rf_config_size)) return NULL;
 
-    dev->pin_sdn = config->pin_sdn;
-    dev->pin_irq = config->pin_irq;
-    dev->pin_cs  = config->pin_cs;
+    si446x_dev_t *dev = calloc(1, sizeof(*dev));
+    if (!dev) return NULL;
+    dev->config = *config;
+    dev->config.rf_config = NULL;  // The profile buffer only has to outlive this call.
+    dev->config.rf_config_size = 0;
+    dev->mutex = xSemaphoreCreateRecursiveMutex();
+    if (!dev->mutex || !configurePins(config)) goto fail;
 
-    dev->cb_rxcomplete = config->cb_rxcomplete;
-    dev->cb_rxinvalid  = config->cb_rxinvalid;
-    dev->cb_sent       = config->cb_sent;
-    dev->cb_rxbegin    = config->cb_rxbegin;
-    dev->cb_wut        = config->cb_wut;
-    dev->cb_lowbatt    = config->cb_lowbatt;
-    dev->cb_cmdtimeout = config->cb_cmdtimeout;
-    dev->user_data     = config->user_data;
-    dev->rf_config     = config->rf_config;  // NULL → default config_data
-
-    // Configure SDN pin
-    if (dev->pin_sdn >= 0) {
-        gpio_config_t sdn_conf = {
-            .pin_bit_mask = 1ULL << dev->pin_sdn,
-            .mode = GPIO_MODE_OUTPUT,
-        };
-        gpio_config(&sdn_conf);
-        gpio_set_level(dev->pin_sdn, 0);
-    }
-
-    // Configure CS pin (manual control)
-    gpio_config_t cs_conf = {
-        .pin_bit_mask = 1ULL << dev->pin_cs,
-        .mode = GPIO_MODE_OUTPUT,
-    };
-    gpio_config(&cs_conf);
-    gpio_set_level(dev->pin_cs, 1);
-
-    // Configure IRQ pin
-    if (dev->pin_irq >= 0) {
-        gpio_config_t irq_conf = {
-            .pin_bit_mask = 1ULL << dev->pin_irq,
-            .mode = GPIO_MODE_INPUT,
-            .pull_up_en = GPIO_PULLUP_ENABLE,
-        };
-        gpio_config(&irq_conf);
-    }
-
-    // Initialize SPI bus
     spi_bus_config_t buscfg = {
-        .mosi_io_num   = config->pin_mosi,
-        .miso_io_num   = config->pin_miso,
-        .sclk_io_num   = config->pin_sclk,
+        .mosi_io_num = config->pin_mosi,
+        .miso_io_num = config->pin_miso,
+        .sclk_io_num = config->pin_sclk,
         .quadwp_io_num = -1,
         .quadhd_io_num = -1,
-        .max_transfer_sz = 256,
+        .max_transfer_sz = 64,
     };
-
+    // Keep the radios on non-DMA SPI while LCD DMA is active.
     esp_err_t ret = spi_bus_initialize(config->spi_host, &buscfg, SPI_DMA_DISABLED);
-    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "SPI bus init failed: %s", esp_err_to_name(ret));
-        free(dev);
-        return NULL;
-    }
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) goto fail;
+    dev->owns_bus = ret == ESP_OK;
 
     spi_device_interface_config_t devcfg = {
         .clock_speed_hz = config->spi_clock_speed_hz > 0 ? config->spi_clock_speed_hz : 8000000,
-        .mode           = 0,
-        .spics_io_num   = -1,
-        .queue_size     = 1,
+        .mode = 0,
+        .spics_io_num = -1,
+        .queue_size = 1,
     };
+    if (spi_bus_add_device(config->spi_host, &devcfg, &dev->spi_dev) != ESP_OK) goto fail;
 
-    ret = spi_bus_add_device(config->spi_host, &devcfg, &dev->spi_dev);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "SPI device add failed: %s", esp_err_to_name(ret));
-        free(dev);
-        return NULL;
-    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    const uint8_t *cfg = config->rf_config ? config->rf_config : config_data;
+    size_t size = config->rf_config ? config->rf_config_size : sizeof(config_data);
+    si446x_info_t info;
+    uint8_t status[8];
+    if (!applyStartupConfig(dev, cfg, size) || !Si446x_getInfo(dev, &info) ||
+        !readInterrupts(dev, status) || !setState(dev, SI446X_STATE_SLEEP)) goto fail;
 
-    dev->mutex = xSemaphoreCreateRecursiveMutex();
+    if (config->cb_sent) dev->callbacks |= SI446X_CBS_SENT;
+    if (config->cb_rxbegin) dev->callbacks |= SI446X_CBS_RXBEGIN;
+    ESP_LOGI(TAG, "Si4464 initialized on CS %d", config->pin_cs);
+    return dev;
 
-    cs_high(dev);
-    resetDevice(dev);
-    delay_ms(100);
-
-    ESP_LOGI(TAG, "Testing SPI connectivity...");
-    {
-        spi_device_acquire_bus(dev->spi_dev, portMAX_DELAY);
-        cs_low(dev);
-        uint8_t byte0 = raw_spi_transfer(dev, 0x44);
-        uint8_t byte1 = raw_spi_transfer(dev, 0xFF);
-        uint8_t byte2 = raw_spi_transfer(dev, 0xFF);
-        cs_high(dev);
-        spi_device_release_bus(dev->spi_dev);
-        ESP_LOGI(TAG, "SPI raw test: TX=0x44 -> RX: 0x%02X 0x%02X 0x%02X",
-                 byte0, byte1, byte2);
-
-        spi_device_acquire_bus(dev->spi_dev, portMAX_DELAY);
-        cs_low(dev);
-        uint8_t nop_rx = raw_spi_transfer(dev, 0x00);
-        cs_high(dev);
-        spi_device_release_bus(dev->spi_dev);
-        ESP_LOGI(TAG, "SPI NOP: TX=0x00 -> RX: 0x%02X", nop_rx);
-    }
-
-    ESP_LOGI(TAG, "MISO (GPIO%d) level: %d",
-             config->pin_miso, gpio_get_level(config->pin_miso));
-
-    ESP_LOGI(TAG, "Applying startup config...");
-    applyStartupConfig(dev);
-    interrupt_dev(dev, NULL);
-    Si446x_sleep((si446x_handle_t)dev);
-
-    dev->enabledInterrupts[IRQ_PACKET] =
-        (1 << SI446X_PACKET_RX_PEND) | (1 << SI446X_CRC_ERROR_PEND);
-
-    ESP_LOGI(TAG, "Si446x initialized");
-    return (si446x_handle_t)dev;
+fail:
+    ESP_LOGE(TAG, "Radio initialization failed on CS %d", config->pin_cs);
+    Si446x_deinit(dev);
+    return NULL;
 }
 
-void Si446x_deinit(si446x_handle_t handle)
+void Si446x_deinit(si446x_handle_t dev)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
     if (!dev) return;
-    spi_bus_remove_device(dev->spi_dev);
-    vSemaphoreDelete(dev->mutex);
+    if (dev->spi_dev) spi_bus_remove_device(dev->spi_dev);
+    if (dev->owns_bus) spi_bus_free(dev->config.spi_host);
+    if (dev->mutex) vSemaphoreDelete(dev->mutex);
     free(dev);
 }
 
-void Si446x_getInfo(si446x_handle_t handle, si446x_info_t *info)
+uint8_t Si446x_getInfo(si446x_handle_t dev, si446x_info_t *info)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    uint8_t data[8] = { SI446X_CMD_PART_INFO };
-    doAPI(dev, data, 1, data, 8);
-
-    info->chipRev   = data[0];
-    info->part      = (data[1] << 8) | data[2];
-    info->partBuild = data[3];
-    info->id        = (data[4] << 8) | data[5];
-    info->customer  = data[6];
-    info->romId     = data[7];
-
-    data[0] = SI446X_CMD_FUNC_INFO;
-    doAPI(dev, data, 1, data, 6);
-
-    info->revExternal = data[0];
-    info->revBranch   = data[1];
-    info->revInternal = data[2];
-    info->patch       = (data[3] << 8) | data[4];
-    info->func        = data[5];
+    if (!info) return 0;
+    *info = (si446x_info_t){0};
+    if (!lock(dev)) return 0;
+    const uint8_t part_cmd = SI446X_CMD_PART_INFO;
+    const uint8_t func_cmd = SI446X_CMD_FUNC_INFO;
+    uint8_t part[8], func[6];
+    // A floating MISO can look like permanent CTS (all ones). Verify the
+    // expected part on every query, including diagnostics after startup.
+    bool ok = doAPI(dev, &part_cmd, 1, part, sizeof(part)) &&
+              part[1] == 0x44 && part[2] == 0x64 &&
+              doAPI(dev, &func_cmd, 1, func, sizeof(func));
+    if (ok) {
+        info->chipRev = part[0];
+        info->part = (part[1] << 8) | part[2];
+        info->partBuild = part[3];
+        info->id = (part[4] << 8) | part[5];
+        info->customer = part[6];
+        info->romId = part[7];
+        info->revExternal = func[0];
+        info->revBranch = func[1];
+        info->revInternal = func[2];
+        info->patch = (func[3] << 8) | func[4];
+        info->func = func[5];
+    }
+    unlock(dev);
+    return ok;
 }
 
-int16_t Si446x_getRSSI(si446x_handle_t handle)
+int16_t Si446x_getRSSI(si446x_handle_t dev)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    xSemaphoreTakeRecursive(dev->mutex, portMAX_DELAY);
-    uint8_t data[3] = { SI446X_CMD_GET_MODEM_STATUS, 0xFF };
-    doAPI(dev, data, 2, data, 3);
-    int16_t rssi = rssi_dBm(data[2]);
-    xSemaphoreGiveRecursive(dev->mutex);
-    return rssi;
+    if (!lock(dev)) return SI446X_RSSI_INVALID;
+    const uint8_t cmd[] = { SI446X_CMD_GET_MODEM_STATUS, 0xFF };
+    uint8_t data[3];
+    bool ok = doAPI(dev, cmd, sizeof(cmd), data, sizeof(data));
+    unlock(dev);
+    return ok ? rssi_dBm(data[2]) : SI446X_RSSI_INVALID;
 }
 
-si446x_state_t Si446x_getState(si446x_handle_t handle)
+si446x_state_t Si446x_getState(si446x_handle_t dev)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    xSemaphoreTakeRecursive(dev->mutex, portMAX_DELAY);
+    if (!lock(dev)) return SI446X_STATE_NOCHANGE;
     si446x_state_t state = getState(dev);
-    xSemaphoreGiveRecursive(dev->mutex);
+    unlock(dev);
     return state;
 }
 
-void Si446x_setTxPower(si446x_handle_t handle, uint8_t pwr)
+uint8_t Si446x_setupCallback(si446x_handle_t dev, uint16_t callbacks, uint8_t state)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    setProperty(dev, SI446X_PA_PWR_LVL, pwr);
-}
-
-void Si446x_setLowBatt(si446x_handle_t handle, uint16_t voltage)
-{
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    setProperty(dev, SI446X_GLOBAL_LOW_BATT_THRESH, (voltage / 50) - 30);
-}
-
-void Si446x_setupWUT(si446x_handle_t handle, uint8_t r, uint16_t m,
-                     uint8_t ldc, uint8_t config)
-{
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    if (!(config & (SI446X_WUT_RUN | SI446X_WUT_BATT | SI446X_WUT_RX)))
-        return;
-
-    setProperty(dev, SI446X_GLOBAL_WUT_CONFIG, 0);
-
-    uint8_t doRun  = !!(config & SI446X_WUT_RUN);
-    uint8_t doBatt = !!(config & SI446X_WUT_BATT);
-    uint8_t doRx   = (config & SI446X_WUT_RX);
-
-    uint8_t intChip = 0;
-    intChip |= doBatt << SI446X_INT_CTL_CHIP_LOW_BATT_EN;
-    intChip |= doRun  << SI446X_INT_CTL_CHIP_WUT_EN;
-    dev->enabledInterrupts[IRQ_CHIP] = intChip;
-    setProperty(dev, SI446X_INT_CTL_CHIP_ENABLE, intChip);
-
-    if (getProperty(dev, SI446X_GLOBAL_CLK_CFG) != SI446X_DIVIDED_CLK_32K_SEL_RC) {
-        setProperty(dev, SI446X_GLOBAL_CLK_CFG, SI446X_DIVIDED_CLK_32K_SEL_RC);
-        delay_us(300);
-    }
-
-    uint8_t properties[5];
-    properties[0]  = doRx   ? SI446X_GLOBAL_WUT_CONFIG_WUT_LDC_EN_RX : 0;
-    properties[0] |= doBatt << SI446X_GLOBAL_WUT_CONFIG_WUT_LBD_EN;
-    properties[0] |= 1 << SI446X_GLOBAL_WUT_CONFIG_WUT_EN;
-    properties[1]  = m >> 8;
-    properties[2]  = m;
-    properties[3]  = r | SI446X_LDC_MAX_PERIODS_TWO | (1 << SI446X_WUT_SLEEP);
-    properties[4]  = ldc;
-    setProperties(dev, SI446X_GLOBAL_WUT_CONFIG, properties, sizeof(properties));
-}
-
-void Si446x_disableWUT(si446x_handle_t handle)
-{
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    setProperty(dev, SI446X_GLOBAL_WUT_CONFIG, 0);
-    setProperty(dev, SI446X_GLOBAL_CLK_CFG, 0);
-}
-
-void Si446x_setupCallback(si446x_handle_t handle, uint16_t callbacks, uint8_t state)
-{
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    uint8_t data[2];
-    getProperties(dev, SI446X_INT_CTL_PH_ENABLE, data, sizeof(data));
-
-    if (state) {
-        data[0] |=  callbacks >> 8;
-        data[1] |=  callbacks;
-    } else {
-        data[0] &= ~(callbacks >> 8);
-        data[1] &= ~callbacks;
-    }
-
-    dev->enabledInterrupts[IRQ_PACKET] = data[0];
-    dev->enabledInterrupts[IRQ_MODEM]  = data[1];
-    setProperties(dev, SI446X_INT_CTL_PH_ENABLE, data, sizeof(data));
-}
-
-uint8_t Si446x_sleep(si446x_handle_t handle)
-{
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    if (getState(dev) == SI446X_STATE_TX)
-        return 0;
-    setState(dev, SI446X_STATE_SLEEP);
+    if (!lock(dev)) return 0;
+    // The driver needs both events even if the application disables callbacks.
+    if (state) dev->callbacks |= callbacks;
+    else dev->callbacks &= ~callbacks;
+    unlock(dev);
     return 1;
 }
 
-void Si446x_read(si446x_handle_t handle, void *buff, uint8_t len)
+static bool canRetune(si446x_dev_t *dev)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    xSemaphoreTakeRecursive(dev->mutex, portMAX_DELAY);
-    spi_device_acquire_bus(dev->spi_dev, portMAX_DELAY);
-    cs_low(dev);
-
-    raw_spi_transfer_nr(dev, SI446X_CMD_READ_RX_FIFO);
-    for (uint8_t i = 0; i < len; i++)
-        ((uint8_t *)buff)[i] = raw_spi_transfer(dev, 0xFF);
-
-    cs_high(dev);
-    spi_device_release_bus(dev->spi_dev);
-    xSemaphoreGiveRecursive(dev->mutex);
+    if (dev->tx_pending) return false;
+    si446x_state_t state = getState(dev);
+    return state != SI446X_STATE_NOCHANGE && state != SI446X_STATE_TX;
 }
 
-uint8_t Si446x_TX(si446x_handle_t handle, void *packet, uint8_t len,
+static bool prepareRadio(si446x_dev_t *dev)
+{
+    const uint8_t clear[] = { SI446X_CMD_FIFO_INFO, SI446X_FIFO_CLEAR_RX | SI446X_FIFO_CLEAR_TX };
+    uint8_t status[8];
+    if (!canRetune(dev) || !setState(dev, IDLE_STATE)) return false;
+    dev->rx_started = false;
+    dev->payload_remaining = 0;
+    return doAPI(dev, clear, sizeof(clear), NULL, 0) && readInterrupts(dev, status);
+}
+
+uint8_t Si446x_setPacketProfile(si446x_handle_t dev, uint8_t fixed_len, uint16_t sync_word)
+{
+    if (fixed_len > SI446X_MAX_PACKET_LEN || !lock(dev)) return 0;
+    if (!prepareRadio(dev)) {
+        unlock(dev);
+        return 0;
+    }
+
+    // AN626: field 1 holds either the length or the entire fixed payload.
+    // TX and RX have separate field lengths. Start the CRC on field 1,
+    // and send/check it only at the end of the last active field.
+    const uint8_t sync[] = { (uint8_t)(sync_word >> 8), (uint8_t)sync_word };
+    const uint8_t length[] = { fixed_len ? 0 : 0x0A, fixed_len ? 0 : 1 };
+    const uint8_t tx_fields[] = {
+        0, fixed_len ? fixed_len : 1, 0x04, fixed_len ? 0xA2 : 0x82,
+        0, fixed_len ? 0 : SI446X_MAX_PACKET_LEN, 0, fixed_len ? 0 : 0x22
+    };
+    const uint8_t rx_fields[] = {
+        0, fixed_len ? fixed_len : 1, 0x04, fixed_len ? 0x8A : 0x82,
+        0, fixed_len ? 0 : SI446X_MAX_PACKET_LEN, 0, fixed_len ? 0 : 0x0A
+    };
+    uint8_t status[8];
+    bool ok = setProperties(dev, 0x1101, sync, sizeof(sync)) &&
+              setProperties(dev, PKT_PROP(0x08), length, sizeof(length)) &&
+              setProperties(dev, SI446X_PKT_FIELD_1_LENGTH, tx_fields, sizeof(tx_fields)) &&
+              setProperties(dev, PKT_PROP(0x21), rx_fields, sizeof(rx_fields)) &&
+              readInterrupts(dev, status);
+    // No traffic is safe after partial writes until a complete profile is set.
+    dev->profile_dirty = !ok;
+    if (ok) dev->fixed_len = fixed_len;
+    unlock(dev);
+    return ok;
+}
+
+uint8_t Si446x_sleep(si446x_handle_t dev)
+{
+    if (!lock(dev)) return 0;
+    bool ok = canRetune(dev) && setState(dev, SI446X_STATE_SLEEP);
+    if (ok) {
+        dev->rx_started = false;
+        dev->payload_remaining = 0;
+    }
+    unlock(dev);
+    return ok;
+}
+
+uint8_t Si446x_read(si446x_handle_t dev, void *buff, uint8_t len)
+{
+    if (!buff || !len || !lock(dev)) return 0;
+    const uint8_t cmd = SI446X_CMD_READ_RX_FIFO;
+    bool ok = len <= dev->payload_remaining && exchange(dev, &cmd, 1, buff, len);
+    if (ok) dev->payload_remaining -= len;
+    else dev->payload_remaining = 0;
+    unlock(dev);
+    return ok;
+}
+
+uint8_t Si446x_TX(si446x_handle_t dev, const void *packet, uint8_t len,
                   uint8_t channel, si446x_state_t onTxFinish)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-#if SI446X_FIXED_LENGTH
-    ((void)(len));
-#endif
-
-    xSemaphoreTakeRecursive(dev->mutex, portMAX_DELAY);
-    if (getState(dev) == SI446X_STATE_TX) {
-        xSemaphoreGiveRecursive(dev->mutex);
+    if (!packet || !len || len > SI446X_MAX_PACKET_LEN ||
+        (onTxFinish != SI446X_STATE_RX && onTxFinish != SI446X_STATE_READY &&
+         onTxFinish != SI446X_STATE_SLEEP) || !lock(dev)) return 0;
+    if (dev->profile_dirty || (dev->fixed_len && dev->fixed_len != len) || !prepareRadio(dev)) {
+        unlock(dev);
         return 0;
     }
 
-    setState(dev, IDLE_STATE);
-    clearFIFO(dev);
-    interrupt2(dev, NULL, 0, 0, 0xFF);
+    uint8_t fifo[SI446X_MAX_PACKET_LEN + 2] = { SI446X_CMD_WRITE_TX_FIFO };
+    size_t offset = 1;
+    if (!dev->fixed_len) fifo[offset++] = len;
+    memcpy(fifo + offset, packet, len);
 
-    spi_device_acquire_bus(dev->spi_dev, portMAX_DELAY);
-    cs_low(dev);
-
-    raw_spi_transfer_nr(dev, SI446X_CMD_WRITE_TX_FIFO);
-#if !SI446X_FIXED_LENGTH
-    raw_spi_transfer_nr(dev, len);
-    for (uint8_t i = 0; i < len; i++)
-        raw_spi_transfer_nr(dev, ((uint8_t *)packet)[i]);
-#else
-    for (uint8_t i = 0; i < SI446X_FIXED_LENGTH; i++)
-        raw_spi_transfer_nr(dev, ((uint8_t *)packet)[i]);
-#endif
-
-    cs_high(dev);
-    spi_device_release_bus(dev->spi_dev);
-
-#if !SI446X_FIXED_LENGTH
-    setProperty(dev, SI446X_PKT_FIELD_2_LENGTH_LOW, len);
-#endif
-
-    uint8_t data[] = {
-        SI446X_CMD_START_TX,
-        channel,
-        (uint8_t)(onTxFinish << 4),
-        0,
-        SI446X_FIXED_LENGTH,
-        0,
-        0
+    // TX_LEN=0 uses the TX field properties. Split RX fields keep the full RX
+    // limit when the hardware automatically returns to RX after transmission.
+    const uint8_t start[] = {
+        SI446X_CMD_START_TX, channel, (uint8_t)(onTxFinish << 4), 0, 0, 0, 0
     };
-    doAPI(dev, data, sizeof(data), NULL, 0);
-
-#if !SI446X_FIXED_LENGTH
-    setProperty(dev, SI446X_PKT_FIELD_2_LENGTH_LOW, MAX_PACKET_LEN);
-#endif
-
-    xSemaphoreGiveRecursive(dev->mutex);
-    return 1;
+    bool ok = (dev->fixed_len || setProperty(dev, SI446X_PKT_FIELD_2_LENGTH_LOW, len)) &&
+              exchange(dev, fifo, offset + len, NULL, 0) &&
+              doAPI(dev, start, sizeof(start), NULL, 0);
+    if (ok) {
+        dev->tx_pending = true;
+        dev->tx_start = xTaskGetTickCount();
+    }
+    unlock(dev);
+    return ok;
 }
 
-void Si446x_RX(si446x_handle_t handle, uint8_t channel)
+uint8_t Si446x_RX(si446x_handle_t dev, uint8_t channel)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    xSemaphoreTakeRecursive(dev->mutex, portMAX_DELAY);
-    setState(dev, IDLE_STATE);
-    clearFIFO(dev);
-    interrupt2(dev, NULL, 0, 0, 0xFF);
-
-    uint8_t data[] = {
-        SI446X_CMD_START_RX,
-        channel,
-        0,
-        0,
-        SI446X_FIXED_LENGTH,
-        SI446X_STATE_NOCHANGE,
-        IDLE_STATE,
-        SI446X_STATE_SLEEP
+    if (!lock(dev)) return 0;
+    // On CRC errors enter SLEEP before re-arming (Si4464-B1B erratum 2.14).
+    const uint8_t start[] = {
+        SI446X_CMD_START_RX, channel, 0, 0, 0, SI446X_STATE_NOCHANGE,
+        IDLE_STATE, SI446X_STATE_SLEEP
     };
-    doAPI(dev, data, sizeof(data), NULL, 0);
-    xSemaphoreGiveRecursive(dev->mutex);
+    bool ok = !dev->profile_dirty && prepareRadio(dev) && doAPI(dev, start, sizeof(start), NULL, 0);
+    unlock(dev);
+    return ok;
 }
 
-uint16_t Si446x_adc_gpio(si446x_handle_t handle, uint8_t pin)
+static bool receivePacket(si446x_dev_t *dev, uint8_t *length)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    return getADC(dev, SI446X_ADC_CONV_GPIO | pin,
-                  (SI446X_ADC_SPEED << 4) | SI446X_ADC_RANGE_3P6, 0);
+    const uint8_t count_cmd[] = { SI446X_CMD_FIFO_INFO, 0 };
+    const uint8_t read_cmd = SI446X_CMD_READ_RX_FIFO;
+    uint8_t info[2];
+    if (!doAPI(dev, count_cmd, sizeof(count_cmd), info, sizeof(info))) return false;
+
+    // Distinguish transport failures (false) from malformed packets (length 0).
+    uint8_t count = info[0];
+    *length = 0;
+    if (dev->fixed_len) {
+        if (count == dev->fixed_len) *length = count;
+    } else if (count >= 2 && count <= SI446X_MAX_PACKET_LEN + 1) {
+        uint8_t prefix;
+        if (!exchange(dev, &read_cmd, 1, &prefix, 1)) return false;
+        if (prefix == count - 1) *length = prefix;
+    }
+    return true;
 }
 
-uint16_t Si446x_adc_battery(si446x_handle_t handle)
+static bool serviceRadio(si446x_dev_t *dev)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    uint16_t result = getADC(dev, SI446X_ADC_CONV_BATT, (SI446X_ADC_SPEED << 4), 2);
-    return ((uint32_t)result * 75) / 32;
+    uint8_t status[8];
+    if (!readInterrupts(dev, status)) return false;
+    const si446x_config_t *cfg = &dev->config;
+    TickType_t now = xTaskGetTickCount();
+
+    // Dispatch SENT before any RX callback, which may immediately re-arm RX.
+    if (dev->tx_pending) {
+        if (status[2] & (1u << SI446X_PACKET_SENT_PEND)) {
+            dev->tx_pending = false;
+            if ((dev->callbacks & SI446X_CBS_SENT) && cfg->cb_sent) {
+                cfg->cb_sent(dev, cfg->user_data);
+            }
+        } else if ((TickType_t)(now - dev->tx_start) >= PACKET_TIMEOUT_TICKS) {
+            // Si4464-B1B erratum 2.4 requires aborting via SLEEP.
+            setState(dev, SI446X_STATE_SLEEP);
+            return false;
+        }
+    }
+
+    bool sync = status[4] & (1u << SI446X_SYNC_DETECT_PEND);
+    bool received = status[2] & (1u << SI446X_PACKET_RX_PEND);
+    bool invalid = status[2] & (1u << SI446X_CRC_ERROR_PEND);
+    if (sync) {
+        dev->rx_started = true;
+        dev->rx_start = now;
+    }
+    if (dev->rx_started && !received && !invalid &&
+        (TickType_t)(now - dev->rx_start) >= PACKET_TIMEOUT_TICKS) {
+        // A zero-length frame can leave B1B stuck in RX (erratum 2.10).
+        if (!setState(dev, SI446X_STATE_SLEEP)) return false;
+        invalid = true;
+    }
+
+    if (sync || received || invalid) {
+        const uint8_t cmd = SI446X_CMD_READ_FRR_A;
+        uint8_t raw_rssi;
+        if (!exchange(dev, &cmd, 1, &raw_rssi, 1)) return false;
+        int16_t rssi = rssi_dBm(raw_rssi);
+        if (sync && (dev->callbacks & SI446X_CBS_RXBEGIN) && cfg->cb_rxbegin) {
+            cfg->cb_rxbegin(dev, rssi, cfg->user_data);
+        }
+        if (received || invalid) {
+            dev->rx_started = false;
+            uint8_t length = 0;
+            if (!invalid && !receivePacket(dev, &length)) return false;
+            if (length) {
+                dev->payload_remaining = length;
+                if (cfg->cb_rxcomplete) cfg->cb_rxcomplete(dev, length, rssi, cfg->user_data);
+            } else {
+                dev->payload_remaining = 0;
+                if (cfg->cb_rxinvalid) cfg->cb_rxinvalid(dev, rssi, cfg->user_data);
+            }
+        }
+    }
+    if ((status[6] & (1u << SI446X_LOW_BATT_PEND)) && cfg->cb_lowbatt) {
+        cfg->cb_lowbatt(dev, cfg->user_data);
+    }
+    if ((status[6] & (1u << SI446X_WUT_PEND)) && cfg->cb_wut) {
+        cfg->cb_wut(dev, cfg->user_data);
+    }
+    return true;
 }
 
-float Si446x_adc_temperature(si446x_handle_t handle)
+uint8_t Si446x_SERVICE(si446x_handle_t dev)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    float result = (float)getADC(dev, SI446X_ADC_CONV_TEMP, (SI446X_ADC_SPEED << 4), 4);
-    return (899.0f / 4096.0f) * result - 293.0f;
+    if (!lock(dev)) return 0;
+    bool ok = serviceRadio(dev);
+    if (!ok) {
+        dev->tx_pending = false;
+        dev->rx_started = false;
+        dev->payload_remaining = 0;
+    }
+    unlock(dev);
+    return ok;
 }
 
-void Si446x_writeGPIO(si446x_handle_t handle, si446x_gpio_t pin, uint8_t value)
+void Si446x_setTxPower(si446x_handle_t dev, uint8_t pwr)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    uint8_t data[] = {
-        SI446X_CMD_GPIO_PIN_CFG,
-        SI446X_GPIO_MODE_DONOTHING,
-        SI446X_GPIO_MODE_DONOTHING,
-        SI446X_GPIO_MODE_DONOTHING,
-        SI446X_GPIO_MODE_DONOTHING,
-        SI446X_NIRQ_MODE_DONOTHING,
-        SI446X_SDO_MODE_DONOTHING,
-        SI446X_GPIO_DRV_HIGH
+    if (pwr > SI446X_MAX_TX_POWER || !lock(dev)) return;
+    setProperty(dev, SI446X_PA_PWR_LVL, pwr);
+    unlock(dev);
+}
+
+void Si446x_setLowBatt(si446x_handle_t dev, uint16_t voltage)
+{
+    if (voltage < 1500 || !lock(dev)) return;
+    setProperty(dev, SI446X_GLOBAL_LOW_BATT_THRESH, (voltage / 50) - 30);
+    unlock(dev);
+}
+
+void Si446x_setupWUT(si446x_handle_t dev, uint8_t r, uint16_t m,
+                     uint8_t ldc, uint8_t config)
+{
+    if (!(config & (SI446X_WUT_RUN | SI446X_WUT_BATT | SI446X_WUT_RX)) || !lock(dev)) return;
+
+    bool doRun = config & SI446X_WUT_RUN;
+    bool doBatt = config & SI446X_WUT_BATT;
+    bool doRx = config & SI446X_WUT_RX;
+    uint8_t chip = CHIP_ERRORS | (doBatt << SI446X_INT_CTL_CHIP_LOW_BATT_EN) |
+                   (doRun << SI446X_INT_CTL_CHIP_WUT_EN);
+    uint8_t clk;
+    if (!setProperty(dev, SI446X_GLOBAL_WUT_CONFIG, 0) ||
+        !setProperty(dev, SI446X_INT_CTL_CHIP_ENABLE, chip) ||
+        !getProperties(dev, SI446X_GLOBAL_CLK_CFG, &clk, 1)) goto done;
+
+    if (clk != SI446X_DIVIDED_CLK_32K_SEL_RC) {
+        if (!setProperty(dev, SI446X_GLOBAL_CLK_CFG, SI446X_DIVIDED_CLK_32K_SEL_RC)) goto done;
+        esp_rom_delay_us(300);
+    }
+
+    const uint8_t properties[] = {
+        (doRx ? SI446X_GLOBAL_WUT_CONFIG_WUT_LDC_EN_RX : 0) |
+            (doBatt << SI446X_GLOBAL_WUT_CONFIG_WUT_LBD_EN) |
+            (1u << SI446X_GLOBAL_WUT_CONFIG_WUT_EN),
+        m >> 8, (uint8_t)m, r | SI446X_LDC_MAX_PERIODS_TWO | (1u << SI446X_WUT_SLEEP), ldc
     };
+    setProperties(dev, SI446X_GLOBAL_WUT_CONFIG, properties, sizeof(properties));
+done:
+    unlock(dev);
+}
+
+void Si446x_disableWUT(si446x_handle_t dev)
+{
+    if (!lock(dev)) return;
+    if (setProperty(dev, SI446X_GLOBAL_WUT_CONFIG, 0) &&
+        setProperty(dev, SI446X_INT_CTL_CHIP_ENABLE, CHIP_ERRORS)) {
+        setProperty(dev, SI446X_GLOBAL_CLK_CFG, 0);
+    }
+    unlock(dev);
+}
+
+static bool getADC(si446x_dev_t *dev, uint8_t adc_en, uint8_t range, uint8_t part, uint16_t *value)
+{
+    if (!lock(dev)) return false;
+    const uint8_t cmd[] = { SI446X_CMD_GET_ADC_READING, adc_en, (SI446X_ADC_SPEED << 4) | range };
+    uint8_t reply[6];
+    bool ok = doAPI(dev, cmd, sizeof(cmd), reply, sizeof(reply));
+    if (ok) *value = (reply[part] << 8) | reply[part + 1];
+    unlock(dev);
+    return ok;
+}
+
+uint16_t Si446x_adc_gpio(si446x_handle_t dev, uint8_t pin)
+{
+    uint16_t value;
+    return pin <= SI446X_GPIO3 &&
+           getADC(dev, SI446X_ADC_CONV_GPIO | pin, SI446X_ADC_RANGE_3P6, 0, &value)
+           ? value : 0;
+}
+
+uint16_t Si446x_adc_battery(si446x_handle_t dev)
+{
+    uint16_t value;
+    return getADC(dev, SI446X_ADC_CONV_BATT, 0, 2, &value) ? ((uint32_t)value * 75) / 32 : 0;
+}
+
+float Si446x_adc_temperature(si446x_handle_t dev)
+{
+    uint16_t value;
+    return getADC(dev, SI446X_ADC_CONV_TEMP, 0, 4, &value)
+           ? (899.0f / 4096.0f) * value - 293.0f : NAN;
+}
+
+void Si446x_writeGPIO(si446x_handle_t dev, si446x_gpio_t pin, uint8_t value)
+{
+    if ((unsigned)pin > SI446X_SDO || !lock(dev)) return;
+    uint8_t data[8] = { SI446X_CMD_GPIO_PIN_CFG };
     data[pin + 1] = value;
     doAPI(dev, data, sizeof(data), NULL, 0);
+    unlock(dev);
 }
 
-uint8_t Si446x_readGPIO(si446x_handle_t handle)
+uint8_t Si446x_readGPIO(si446x_handle_t dev)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    uint8_t data[4] = { SI446X_CMD_GPIO_PIN_CFG };
-    doAPI(dev, data, 1, data, sizeof(data));
+    if (!lock(dev)) return 0;
+    const uint8_t cmd = SI446X_CMD_GPIO_PIN_CFG;
+    uint8_t data[4];
+    bool ok = doAPI(dev, &cmd, 1, data, sizeof(data));
+    unlock(dev);
+    if (!ok) return 0;
     return data[0] >> 7
          | (data[1] & 0x80) >> 6
          | (data[2] & 0x80) >> 5
          | (data[3] & 0x80) >> 4;
 }
 
-uint8_t Si446x_dump(si446x_handle_t handle, void *buff, uint8_t group)
+uint8_t Si446x_dump(si446x_handle_t dev, void *buff, uint8_t group)
 {
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
     static const uint8_t groupSizes[] = {
         SI446X_PROP_GROUP_GLOBAL,       0x0A,
         SI446X_PROP_GROUP_INT,          0x04,
@@ -703,64 +694,16 @@ uint8_t Si446x_dump(si446x_handle_t handle, void *buff, uint8_t group)
 
     if (buff == NULL) return length;
 
+    if (!lock(dev)) return 0;
     for (uint8_t i = 0; i < length; i += 16) {
         uint8_t count = length - i;
         if (count > 16) count = 16;
-        getProperties(dev, (group << 8) | i, ((uint8_t *)buff) + i, count);
+        if (!getProperties(dev, (group << 8) | i, ((uint8_t *)buff) + i, count)) {
+            length = 0;
+            break;
+        }
     }
-
+    unlock(dev);
     return length;
-}
-
-void Si446x_SERVICE(si446x_handle_t handle)
-{
-    si446x_dev_t *dev = (si446x_dev_t *)handle;
-    xSemaphoreTakeRecursive(dev->mutex, portMAX_DELAY);
-
-    uint8_t interrupts[8];
-    interrupt_dev(dev, interrupts);
-
-    interrupts[2] &= dev->enabledInterrupts[IRQ_PACKET];
-    interrupts[4] &= dev->enabledInterrupts[IRQ_MODEM];
-    interrupts[6] &= dev->enabledInterrupts[IRQ_CHIP];
-
-    if (interrupts[4] & (1 << SI446X_SYNC_DETECT_PEND)) {
-        if (dev->cb_rxbegin)
-            dev->cb_rxbegin(handle, getLatchedRSSI(dev), dev->user_data);
-    }
-
-    if (interrupts[2] & (1 << SI446X_PACKET_RX_PEND)) {
-#if !SI446X_FIXED_LENGTH
-        uint8_t len = 0;
-        Si446x_read(handle, &len, 1);
-#else
-        uint8_t len = SI446X_FIXED_LENGTH;
-#endif
-        if (dev->cb_rxcomplete)
-            dev->cb_rxcomplete(handle, len, getLatchedRSSI(dev), dev->user_data);
-    }
-
-    if (interrupts[2] & (1 << SI446X_CRC_ERROR_PEND)) {
-#if IDLE_STATE == SI446X_STATE_READY
-        if (getState(dev) == SI446X_STATE_SPI_ACTIVE)
-            setState(dev, IDLE_STATE);
-#endif
-        if (dev->cb_rxinvalid)
-            dev->cb_rxinvalid(handle, getLatchedRSSI(dev), dev->user_data);
-    }
-
-    if (interrupts[2] & (1 << SI446X_PACKET_SENT_PEND)) {
-        if (dev->cb_sent) dev->cb_sent(handle, dev->user_data);
-    }
-
-    if (interrupts[6] & (1 << SI446X_LOW_BATT_PEND)) {
-        if (dev->cb_lowbatt) dev->cb_lowbatt(handle, dev->user_data);
-    }
-
-    if (interrupts[6] & (1 << SI446X_WUT_PEND)) {
-        if (dev->cb_wut) dev->cb_wut(handle, dev->user_data);
-    }
-
-    xSemaphoreGiveRecursive(dev->mutex);
 }
 
