@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdbool.h>
+#include <string.h>
 #include "lvgl.h"
 #include "radio_app.h"
 #include "scan_log.h"
@@ -25,6 +26,8 @@ static lv_obj_t *s_log_status;
 static uint32_t s_log_dropped;
 static bool s_log_available;
 static lv_obj_t *s_send_recv_radio_hint;
+static lv_obj_t *s_channel_slider;
+static lv_obj_t *s_bridge_frequency;
 static lv_obj_t *s_dual_tx_selector;
 static lv_obj_t *s_send_recv_rssi_title;
 static lv_obj_t *s_send_recv_channel_value_label;
@@ -41,10 +44,27 @@ static void example_lvgl_show_home(void);
 static void example_lvgl_show_scanner(void);
 static void example_lvgl_show_send_recv(void);
 static void example_lvgl_show_pc(void);
+static void select_tuning_radio(lv_event_t *e);
+static uint8_t s_tuning_radio;
 
 static bool any_radio_available(void)
 {
     return example_radio_available(0) || example_radio_available(1);
+}
+
+/* Integer formatting preserves single-Hz requests even on builds with no float printf. */
+static void format_frequency(char text[16], uint32_t hz, bool khz)
+{
+    uint32_t scale = khz ? 1000 : 1000000;
+    snprintf(text, 16, "%lu.%0*lu", (unsigned long)(hz / scale), khz ? 3 : 6, (unsigned long)(hz % scale));
+    size_t len = strlen(text);
+    while (len && text[len - 1] == '0') text[--len] = '\0';
+    if (len && text[len - 1] == '.') text[len - 1] = '\0';
+}
+
+static void format_mhz(char text[16], uint32_t hz)
+{
+    format_frequency(text, hz, false);
 }
 
 static void example_lvgl_prepare_root(lv_obj_t *scr)
@@ -67,6 +87,8 @@ static void example_lvgl_prepare_root(lv_obj_t *scr)
     s_log_label = NULL;
     s_log_status = NULL;
     s_send_recv_radio_hint = NULL;
+    s_channel_slider = NULL;
+    s_bridge_frequency = NULL;
     s_dual_tx_selector = NULL;
     s_send_recv_rssi_title = NULL;
     s_send_recv_channel_value_label = NULL;
@@ -132,7 +154,7 @@ static lv_obj_t *example_lvgl_create_mode_button(lv_obj_t *parent, const char *t
         lv_obj_add_state(btn, LV_STATE_DISABLED);
     }
     lv_obj_set_style_pad_all(btn, 0, 0);
-    lv_obj_set_size(btn, 202, 72);
+    lv_obj_set_size(btn, 202, 61);
     lv_obj_align(btn, LV_ALIGN_TOP_MID, 0, y);
     lv_obj_set_style_radius(btn, 16, 0);
     lv_obj_set_style_bg_color(btn, lv_color_hex(0x11293d), 0);
@@ -148,13 +170,13 @@ static lv_obj_t *example_lvgl_create_mode_button(lv_obj_t *parent, const char *t
     lv_obj_t *btn_title = lv_label_create(btn);
     lv_label_set_text(btn_title, title);
     lv_obj_set_style_text_color(btn_title, lv_color_hex(0xf4f8fb), 0);
-    lv_obj_align(btn_title, LV_ALIGN_TOP_LEFT, 14, 9);
+    lv_obj_align(btn_title, LV_ALIGN_TOP_LEFT, 12, 9);
 
     lv_obj_t *btn_subtitle = lv_label_create(btn);
     lv_label_set_text(btn_subtitle, subtitle);
-    lv_obj_set_width(btn_subtitle, 170);
+    lv_obj_set_width(btn_subtitle, 176);
     lv_obj_set_style_text_color(btn_subtitle, lv_color_hex(0x9fc2df), 0);
-    lv_obj_align(btn_subtitle, LV_ALIGN_TOP_LEFT, 14, 29);
+    lv_obj_align(btn_subtitle, LV_ALIGN_TOP_LEFT, 12, 32);
 
     return btn;
 }
@@ -191,18 +213,27 @@ static void example_lvgl_show_rssi(int16_t rssi)
     lv_bar_set_value(s_send_recv_rssi_bar, valid ? rssi : -130, LV_ANIM_OFF);
 }
 
+static void update_bridge_channel(uint8_t channel)
+{
+    uint8_t selected = example_radio_get_send_recv_radio();
+    char first[16], second[16];
+    lv_label_set_text_fmt(s_send_recv_channel_value_label, "CH %u", channel);
+    if (selected == 2) {
+        format_mhz(first, example_radio_channel_hz(0, channel));
+        format_mhz(second, example_radio_channel_hz(1, channel));
+        lv_label_set_text_fmt(s_bridge_frequency, "R0 %s MHz\nR1 %s MHz", first, second);
+    } else {
+        format_mhz(first, example_radio_channel_hz(selected, channel));
+        lv_label_set_text_fmt(s_bridge_frequency, "R%u %s MHz", selected, first);
+    }
+}
+
 static void example_lvgl_send_recv_channel_event_cb(lv_event_t *e)
 {
-    lv_obj_t *slider = lv_event_get_target_obj(e);
-    uint8_t channel = (uint8_t)lv_slider_get_value(slider);
-    char channel_text[24];
-
-    snprintf(channel_text, sizeof(channel_text), "CH %u", channel);
-    if (s_send_recv_channel_value_label != NULL) {
-        lv_label_set_text(s_send_recv_channel_value_label, channel_text);
-    }
-
+    int32_t channel = lv_slider_get_value(lv_event_get_target_obj(e));
+    if (channel < 0 || channel > example_radio_last_channel(example_radio_get_send_recv_radio())) return;
     example_radio_set_send_recv_channel(channel);
+    update_bridge_channel(channel);
     example_lvgl_show_rssi(INT16_MIN);
 }
 
@@ -241,9 +272,13 @@ static void update_scan_controls(void)
     example_scanner_get_range(&first, &last, &dwell_ms);
     /* LVGL needs two points for a line. A single channel draws a level line. */
     lv_chart_set_point_count(s_chart, first == last ? 2 : last - first + 1);
-    lv_label_set_text_fmt(s_scan_first_label, "First CH %u", first);
-    lv_label_set_text_fmt(s_scan_last_label, "Last CH %u", last);
-    lv_label_set_text_fmt(s_scan_range_label, "CH %u-%u   Range " LV_SYMBOL_DOWN, first, last);
+    uint8_t radio = example_radio_get_scanner_radio();
+    char low[16], high[16];
+    format_mhz(low, example_radio_channel_hz(radio, first));
+    format_mhz(high, example_radio_channel_hz(radio, last));
+    lv_label_set_text_fmt(s_scan_first_label, "First CH %u\n%s", first, low);
+    lv_label_set_text_fmt(s_scan_last_label, "Last CH %u\n%s", last, high);
+    lv_label_set_text(s_scan_range_label, "Range in MHz   " LV_SYMBOL_DOWN);
     lv_label_set_text_fmt(s_dwell_label, "%u ms", dwell_ms);
     bool hold = example_scanner_get_hold();
     lv_label_set_text(s_hold_label, hold ? "Hold on" : "Hold off");
@@ -281,7 +316,7 @@ static void scan_control_event_cb(lv_event_t *e)
             last--;
             break;
         case SCAN_LAST_UP:
-            if (last >= 63) return;
+            if (last >= example_radio_last_channel(example_radio_get_scanner_radio())) return;
             last++;
             break;
         default:
@@ -327,10 +362,10 @@ static void create_scan_controls(lv_obj_t *panel)
     s_hold_label = scan_button(panel, 69, 4, 64, SCAN_HOLD, "");
     s_log_label = scan_button(panel, 138, 4, 64, SCAN_LOG, "");
     s_scan_range_label = scan_label(panel, 46);
-    s_scan_first_label = scan_label(panel, 79);
+    s_scan_first_label = scan_label(panel, 69);
     scan_button(panel, 104, 68, 46, SCAN_FIRST_DOWN, "-");
     scan_button(panel, 156, 68, 46, SCAN_FIRST_UP, "+");
-    s_scan_last_label = scan_label(panel, 123);
+    s_scan_last_label = scan_label(panel, 113);
     scan_button(panel, 104, 112, 46, SCAN_LAST_DOWN, "-");
     scan_button(panel, 156, 112, 46, SCAN_LAST_UP, "+");
     s_log_status = scan_label(panel, 160);
@@ -347,12 +382,23 @@ static void example_lvgl_scanner_radio_event_cb(lv_event_t *e)
         return;
     }
     example_radio_set_scanner_radio((uint8_t)idx);
+    update_scan_controls();
     example_lvgl_reset_scanner();
 }
 
 static void example_lvgl_update_radio_hint(void)
 {
     uint8_t selected = example_radio_get_send_recv_radio();
+    uint8_t last = example_radio_last_channel(selected);
+    /* A zero-width LVGL slider range would divide by zero. Hide it for fixed tuning. */
+    if (last) {
+        lv_slider_set_range(s_channel_slider, 0, last);
+        lv_slider_set_value(s_channel_slider, example_radio_get_send_recv_channel(), LV_ANIM_OFF);
+        lv_obj_remove_flag(s_channel_slider, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_channel_slider, LV_OBJ_FLAG_HIDDEN);
+    }
+    update_bridge_channel(example_radio_get_send_recv_channel());
     if (selected == 2) {
         lv_obj_add_flag(s_send_recv_radio_hint, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_dual_tx_selector, LV_OBJ_FLAG_HIDDEN);
@@ -360,7 +406,7 @@ static void example_lvgl_update_radio_hint(void)
     } else {
         lv_obj_add_flag(s_dual_tx_selector, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_send_recv_radio_hint, LV_OBJ_FLAG_HIDDEN);
-        lv_label_set_text(s_send_recv_radio_hint, selected == 1 ? "TX/RX   R1   915 MHz" : "TX/RX   R0   433 MHz");
+        lv_label_set_text(s_send_recv_radio_hint, selected == 1 ? "TX/RX   R1   2FSK" : "TX/RX   R0   OOK");
     }
     lv_label_set_text(s_send_recv_rssi_title, selected == 1 ? "R1 signal" : "R0 signal");
 }
@@ -393,13 +439,15 @@ typedef enum {
     SELECT_SCANNER,
     SELECT_SEND_RECV,
     SELECT_DUAL_TX,
+    SELECT_TUNING,
 } radio_selector_t;
 
 static lv_obj_t *example_lvgl_radio_selector(lv_obj_t *panel, lv_obj_t *above, radio_selector_t kind)
 {
-    static const char * const scanner_map[] = {"R0 433 MHz", "R1 915 MHz", ""};
+    static const char * const scanner_map[] = {"R0 OOK", "R1 2FSK", ""};
     static const char * const send_recv_map[] = {"R0", "R1", "RX both", ""};
-    static const char * const dual_tx_map[] = {"TX R0 433", "TX R1 915", ""};
+    static const char * const dual_tx_map[] = {"TX R0", "TX R1", ""};
+    static const char * const tuning_map[] = {"R0", "R1", ""};
     const char * const *map = scanner_map;
     uint8_t selected = example_radio_get_scanner_radio();
     lv_event_cb_t on_change = example_lvgl_scanner_radio_event_cb;
@@ -411,10 +459,19 @@ static lv_obj_t *example_lvgl_radio_selector(lv_obj_t *panel, lv_obj_t *above, r
         map = dual_tx_map;
         selected = example_radio_get_dual_tx();
         on_change = example_lvgl_dual_tx_event_cb;
+    } else if (kind == SELECT_TUNING) {
+        map = tuning_map;
+        selected = s_tuning_radio;
+        on_change = select_tuning_radio;
     }
     lv_obj_t *selector = lv_btnmatrix_create(panel);
-    lv_obj_set_size(selector, 202, kind == SELECT_SCANNER ? 40 : 36);
-    lv_obj_align_to(selector, above, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 4);
+    if (kind == SELECT_TUNING) {
+        lv_obj_set_size(selector, 122, 34);
+        lv_obj_align(selector, LV_ALIGN_TOP_LEFT, 0, 0);
+    } else {
+        lv_obj_set_size(selector, 202, kind == SELECT_SCANNER ? 40 : 36);
+        lv_obj_align_to(selector, above, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 4);
+    }
     lv_obj_set_style_pad_all(selector, 2, 0);
     lv_obj_set_style_pad_column(selector, 4, 0);
     lv_btnmatrix_set_map(selector, map);
@@ -475,13 +532,11 @@ void example_lvgl_radio_scanner_update(const int16_t *values, uint16_t count,
         update_log_status();
     }
 
-    char status_text[96];
-    if (active_rssi == INT16_MIN) {
-        snprintf(status_text, sizeof(status_text), "CH %u   RSSI unavailable", active_channel);
-    } else {
-        snprintf(status_text, sizeof(status_text), "CH %u   %d dBm   #%lu",
-                 active_channel, active_rssi, (unsigned long)sweep_count);
-    }
+    char status_text[96], mhz[16], signal[20] = "-- dBm";
+    format_mhz(mhz, example_radio_channel_hz(example_radio_get_scanner_radio(), active_channel));
+    if (active_rssi != INT16_MIN) snprintf(signal, sizeof(signal), "%d dBm", active_rssi);
+    snprintf(status_text, sizeof(status_text), "CH %u   %s MHz\n%s   Sweep %lu",
+             active_channel, mhz, signal, (unsigned long)sweep_count);
     lv_label_set_text(s_status_label, status_text);
 
     char summary_text[96];
@@ -491,6 +546,173 @@ void example_lvgl_radio_scanner_update(const int16_t *values, uint16_t count,
         snprintf(summary_text, sizeof(summary_text), "Peak   CH %u   %d dBm", max_channel, max_rssi);
         lv_label_set_text(s_summary_label, summary_text);
     }
+}
+
+/* This editor is a subpage of Home. No radio starts while the user types. */
+enum { TUNE_BASE, TUNE_STEP };
+static struct {
+    lv_obj_t *value[2], *hint;
+    char text[2][16];
+    uint8_t field;
+    bool replace;
+} tuning;
+
+static void show_tuning_values(const char *error)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        lv_obj_set_style_bg_color(lv_obj_get_parent(tuning.value[i]),
+                                  lv_color_hex(tuning.field == i ? 0x116352 : 0x173148), 0);
+        lv_label_set_text(tuning.value[i], tuning.text[i][0] ? tuning.text[i] : "_");
+    }
+    lv_label_set_text(tuning.hint, error ? error : "Step 0 = fixed frequency");
+    lv_obj_set_style_text_color(tuning.hint, lv_color_hex(error ? 0xffb347 : 0x9fc2df), 0);
+}
+
+static void load_tuning(uint8_t radio, bool reset)
+{
+    uint32_t base = radio ? 915000000u : 433000000u, step = 250000u;
+    if (!reset) example_radio_get_frequency(radio, &base, &step);
+    s_tuning_radio = radio;
+    format_mhz(tuning.text[TUNE_BASE], base);
+    format_frequency(tuning.text[TUNE_STEP], step, true);
+    tuning.field = TUNE_BASE;
+    tuning.replace = true;
+    show_tuning_values(NULL);
+}
+
+static void select_tuning_radio(lv_event_t *e)
+{
+    uint32_t radio = lv_btnmatrix_get_selected_btn(lv_event_get_target_obj(e));
+    if (radio < 2 && radio != s_tuning_radio && example_radio_available(radio)) {
+        load_tuning(radio, false);
+    }
+}
+
+static void select_tuning_field(lv_event_t *e)
+{
+    tuning.field = (uintptr_t)lv_event_get_user_data(e);
+    tuning.replace = true;
+    show_tuning_values(NULL);
+}
+
+/* Six places for MHz, three for kHz. Reject excess precision rather than rounding. */
+static bool tuning_hz(uint8_t field, uint32_t *hz)
+{
+    const char *p = tuning.text[field];
+    if (!*p || strlen(p) > 10) return false;
+    uint32_t scale = field == TUNE_BASE ? 1000000 : 1000;
+    uint32_t digits = 0;
+    bool decimal = false;
+    for (; *p; ++p) {
+        if (*p == '.') {
+            if (decimal) return false;
+            decimal = true;
+            continue;
+        }
+        if (decimal) scale /= 10;
+        if (!scale || *p < '0' || *p > '9' || digits > 99999999) return false;
+        digits = digits * 10 + (*p - '0');
+    }
+    if (digits > 999999999u / scale) return false;
+    *hz = digits * scale;
+    return true;
+}
+
+static void tuning_key(lv_event_t *e)
+{
+    lv_obj_t *keys = lv_event_get_target_obj(e);
+    uint32_t id = lv_btnmatrix_get_selected_btn(keys);
+    if (id >= 15) return;
+    const char *key = lv_btnmatrix_get_btn_text(keys, id);
+    char *text = tuning.text[tuning.field];
+    if (!strcmp(key, "Apply")) {
+        uint32_t base, step;
+        if (!tuning_hz(TUNE_BASE, &base)) {
+            show_tuning_values("Check base MHz");
+        } else if (!tuning_hz(TUNE_STEP, &step) || step > 841000000u) {
+            show_tuning_values("Step 0-841000 kHz");
+        } else if (!example_radio_set_frequency(s_tuning_radio, base, step)) {
+            show_tuning_values("Unsupported frequency");
+        } else {
+            example_lvgl_show_home();
+        }
+        return;
+    }
+    if (!strcmp(key, "Reset")) {
+        load_tuning(s_tuning_radio, true);
+        return;
+    }
+    if (!strcmp(key, "Clear")) {
+        text[0] = '\0';
+    } else if (!strcmp(key, LV_SYMBOL_BACKSPACE)) {
+        if (*text) text[strlen(text) - 1] = '\0';
+    } else {
+        if (tuning.replace) text[0] = '\0';
+        if (*key == '.' && strchr(text, '.')) return;
+        if (*key == '.' && !*text) strcpy(text, "0");
+        size_t n = strlen(text);
+        /* Retain an eleventh character as invalid input. Apply must never
+         * silently accept the prefix of an over-precise frequency. */
+        if (n >= 11) {
+            show_tuning_values("Maximum 10 characters");
+            return;
+        }
+        text[n] = *key;
+        text[n + 1] = '\0';
+    }
+    tuning.replace = false;
+    show_tuning_values(strlen(text) > 10 ? "Maximum 10 characters" : NULL);
+}
+
+static void open_tuning(lv_event_t *e)
+{
+    (void)e;
+    if (!any_radio_available()) return;
+    if (!example_radio_available(s_tuning_radio)) s_tuning_radio = example_radio_available(0) ? 0 : 1;
+    lv_obj_t *scr = lv_screen_active();
+    example_lvgl_prepare_root(scr);
+    lv_obj_t *panel = example_lvgl_create_panel(scr);
+    example_lvgl_create_back_button(panel);
+    example_lvgl_radio_selector(panel, NULL, SELECT_TUNING);
+    for (unsigned i = 0; i < 2; ++i) {
+        lv_obj_t *field = lv_button_create(panel);
+        lv_obj_set_size(field, 202, 36);
+        lv_obj_set_style_pad_all(field, 7, 0);
+        lv_obj_align(field, LV_ALIGN_TOP_LEFT, 0, 38 + i * 40);
+        lv_obj_add_event_cb(field, select_tuning_field, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+        lv_obj_t *label = lv_label_create(field);
+        lv_label_set_text(label, i == TUNE_BASE ? "Base MHz" : "Step kHz");
+        lv_obj_align(label, LV_ALIGN_LEFT_MID, 0, 0);
+        tuning.value[i] = lv_label_create(field);
+        lv_obj_align(tuning.value[i], LV_ALIGN_RIGHT_MID, 0, 0);
+    }
+    tuning.hint = lv_label_create(panel);
+    lv_obj_align(tuning.hint, LV_ALIGN_TOP_LEFT, 0, 118);
+    static const char * const keymap[] = {
+        "1", "2", "3", LV_SYMBOL_BACKSPACE, "\n",
+        "4", "5", "6", "Clear", "\n",
+        "7", "8", "9", "Reset", "\n",
+        ".", "0", "Apply", ""
+    };
+    lv_obj_t *keys = lv_btnmatrix_create(panel);
+    lv_obj_set_size(keys, 202, 144);
+    lv_obj_align(keys, LV_ALIGN_TOP_LEFT, 0, 138);
+    lv_obj_set_style_pad_all(keys, 0, 0);
+    lv_obj_set_style_pad_column(keys, 3, 0);
+    lv_obj_set_style_pad_row(keys, 3, 0);
+    lv_obj_set_style_pad_all(keys, 0, LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(keys, lv_color_hex(0x0b1824), 0);
+    lv_btnmatrix_set_map(keys, keymap);
+    lv_btnmatrix_set_btn_ctrl_all(keys, LV_BTNMATRIX_CTRL_CLICK_TRIG | LV_BTNMATRIX_CTRL_NO_REPEAT);
+    lv_btnmatrix_set_btn_width(keys, 14, 2);
+    lv_obj_add_event_cb(keys, tuning_key, LV_EVENT_VALUE_CHANGED, NULL);
+    load_tuning(s_tuning_radio, false);
+
+    lv_obj_t *ranges = lv_label_create(panel);
+    lv_obj_set_style_text_color(ranges, lv_color_hex(0x9fc2df), 0);
+    lv_obj_set_width(ranges, 202);
+    lv_label_set_text(ranges, "MHz  119-159, 177-319,\n353-479, 705-960\nSettings last until reboot.");
+    lv_obj_align(ranges, LV_ALIGN_TOP_LEFT, 0, 290);
 }
 
 static void example_lvgl_show_home(void)
@@ -505,28 +727,38 @@ static void example_lvgl_show_home(void)
     lv_obj_t *eyebrow = lv_label_create(panel);
     lv_label_set_text(eyebrow, "RFStation P4");
     lv_obj_set_style_text_color(eyebrow, lv_color_hex(0x66e0b8), 0);
-    lv_obj_align(eyebrow, LV_ALIGN_TOP_LEFT, 0, 2);
+    lv_obj_align(eyebrow, LV_ALIGN_TOP_LEFT, 0, 8);
+
+    lv_obj_t *tune = lv_button_create(panel);
+    lv_obj_set_size(tune, 84, 34);
+    lv_obj_set_style_pad_all(tune, 0, 0);
+    lv_obj_set_style_bg_color(tune, lv_color_hex(0x116352), 0);
+    lv_obj_align(tune, LV_ALIGN_TOP_RIGHT, 0, 0);
+    if (!any_radio_available()) lv_obj_add_state(tune, LV_STATE_DISABLED);
+    lv_obj_add_event_cb(tune, open_tuning, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *label = lv_label_create(tune);
+    lv_label_set_text(label, "Tuning");
+    lv_obj_center(label);
 
     lv_obj_t *title = lv_label_create(panel);
-    const char *status = "No radios detected";
-    if (example_radio_available(2)) {
-        status = "R0 433 MHz   R1 915 MHz";
-    } else if (any_radio_available()) {
-        status = example_radio_available(0) ? "R0 only   433 MHz" : "R1 only   915 MHz";
+    char mhz[2][16] = { "--", "--" };
+    for (unsigned i = 0; i < 2; ++i) {
+        if (example_radio_available(i)) format_mhz(mhz[i], example_radio_channel_hz(i, 0));
     }
-    lv_label_set_text(title, status);
+    if (any_radio_available()) lv_label_set_text_fmt(title, "R0   %s MHz\nR1   %s MHz", mhz[0], mhz[1]);
+    else lv_label_set_text(title, "No radios detected");
     lv_obj_set_style_text_color(title, lv_color_hex(any_radio_available() ? 0x9fc2df : 0xffb347), 0);
-    lv_obj_align_to(title, eyebrow, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 4);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 36);
 
     example_lvgl_create_mode_button(panel, "Scanner",
-                                    "Sweep channels, hold peaks and log to SD.",
-                                    46, EXAMPLE_UI_MODE_SCANNER, lv_color_hex(0xffb347));
+                                    "Sweep, hold and log.",
+                                    78, EXAMPLE_UI_MODE_SCANNER, lv_color_hex(0xffb347));
     example_lvgl_create_mode_button(panel, "Send & Recv",
-                                    "Pick one TX radio. Listen on one or both.",
-                                    126, EXAMPLE_UI_MODE_SEND_RECV, lv_color_hex(0x66e0b8));
+                                    "Bridge USB and radio.",
+                                    148, EXAMPLE_UI_MODE_SEND_RECV, lv_color_hex(0x66e0b8));
     example_lvgl_create_mode_button(panel, "USB control",
-                                    "Run commands from a PC over USB.",
-                                    206, EXAMPLE_UI_MODE_PC, lv_color_hex(0x4fb3ff));
+                                    "Connect a PC client.",
+                                    218, EXAMPLE_UI_MODE_PC, lv_color_hex(0x4fb3ff));
 }
 
 static void example_lvgl_show_pc(void)
@@ -579,7 +811,7 @@ static void example_lvgl_show_scanner(void)
 
     s_status_label = lv_label_create(panel);
     lv_label_set_text(s_status_label, "Scanning...");
-    lv_obj_set_size(s_status_label, 202, 16);
+    lv_obj_set_size(s_status_label, 202, 36);
     lv_label_set_long_mode(s_status_label, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_color(s_status_label, lv_color_hex(0x9fc2df), 0);
     lv_obj_align_to(s_status_label, title, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 16);
@@ -619,11 +851,7 @@ void example_lvgl_send_recv_update(uint16_t channel, int16_t rssi,
     }
 
     /* Channel label */
-    if (s_send_recv_channel_value_label != NULL) {
-        char ch_text[16];
-        snprintf(ch_text, sizeof(ch_text), "CH %u", channel);
-        lv_label_set_text(s_send_recv_channel_value_label, ch_text);
-    }
+    update_bridge_channel(channel);
 
     example_lvgl_show_rssi(rssi);
 
@@ -711,7 +939,7 @@ static void example_lvgl_show_send_recv(void)
 
     /* ---- Channel card ---- */
     lv_obj_t *channel_card = lv_obj_create(panel);
-    lv_obj_set_size(channel_card, 202, 50);
+    lv_obj_set_size(channel_card, 202, 62);
     lv_obj_align_to(channel_card, s_dual_tx_selector, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 4);
     lv_obj_set_style_radius(channel_card, 14, 0);
     lv_obj_set_style_bg_color(channel_card, lv_color_hex(0x12283a), 0);
@@ -720,33 +948,30 @@ static void example_lvgl_show_send_recv(void)
     lv_obj_set_style_pad_all(channel_card, 5, 0);
     lv_obj_clear_flag(channel_card, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *channel_title = lv_label_create(channel_card);
-    lv_label_set_text(channel_title, "Channel");
-    lv_obj_set_style_text_color(channel_title, lv_color_hex(0x9fc2df), 0);
-    lv_obj_align(channel_title, LV_ALIGN_TOP_LEFT, 0, 0);
+    s_bridge_frequency = lv_label_create(channel_card);
+    lv_obj_set_style_text_color(s_bridge_frequency, lv_color_hex(0x9fc2df), 0);
+    lv_obj_align(s_bridge_frequency, LV_ALIGN_TOP_LEFT, 0, 0);
 
     s_send_recv_channel_value_label = lv_label_create(channel_card);
     lv_label_set_text(s_send_recv_channel_value_label, "CH 0");
     lv_obj_set_style_text_color(s_send_recv_channel_value_label, lv_color_hex(0x66e0b8), 0);
     lv_obj_align(s_send_recv_channel_value_label, LV_ALIGN_TOP_RIGHT, 0, 0);
 
-    lv_obj_t *channel_slider = lv_slider_create(channel_card);
-    lv_obj_set_size(channel_slider, 166, 12);
-    lv_obj_align(channel_slider, LV_ALIGN_BOTTOM_MID, 0, -4);
-    lv_slider_set_range(channel_slider, 0, 63);
-    lv_slider_set_value(channel_slider, example_radio_get_send_recv_channel(), LV_ANIM_OFF);
-    lv_obj_add_event_cb(channel_slider, example_lvgl_send_recv_channel_event_cb,
+    s_channel_slider = lv_slider_create(channel_card);
+    lv_obj_set_size(s_channel_slider, 166, 10);
+    lv_obj_align(s_channel_slider, LV_ALIGN_BOTTOM_MID, 0, -2);
+    lv_obj_add_event_cb(s_channel_slider, example_lvgl_send_recv_channel_event_cb,
                         LV_EVENT_VALUE_CHANGED, NULL);
 
     /* ---- RSSI card ---- */
     lv_obj_t *rssi_card = lv_obj_create(panel);
-    lv_obj_set_size(rssi_card, 202, 42);
-    lv_obj_align_to(rssi_card, channel_card, LV_ALIGN_OUT_BOTTOM_MID, 0, 4);
+    lv_obj_set_size(rssi_card, 202, 37);
+    lv_obj_align_to(rssi_card, channel_card, LV_ALIGN_OUT_BOTTOM_MID, 0, 3);
     lv_obj_set_style_radius(rssi_card, 14, 0);
     lv_obj_set_style_bg_color(rssi_card, lv_color_hex(0x12283a), 0);
     lv_obj_set_style_border_width(rssi_card, 1, 0);
     lv_obj_set_style_border_color(rssi_card, lv_color_hex(0xffb347), 0);
-    lv_obj_set_style_pad_all(rssi_card, 5, 0);
+    lv_obj_set_style_pad_all(rssi_card, 4, 0);
     lv_obj_clear_flag(rssi_card, LV_OBJ_FLAG_SCROLLABLE);
 
     s_send_recv_rssi_title = lv_label_create(rssi_card);
@@ -760,7 +985,7 @@ static void example_lvgl_show_send_recv(void)
     lv_obj_align(s_send_recv_rssi_label, LV_ALIGN_TOP_RIGHT, 0, 0);
 
     s_send_recv_rssi_bar = lv_bar_create(rssi_card);
-    lv_obj_set_size(s_send_recv_rssi_bar, 186, 10);
+    lv_obj_set_size(s_send_recv_rssi_bar, 186, 8);
     lv_obj_align(s_send_recv_rssi_bar, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_bar_set_range(s_send_recv_rssi_bar, -130, -30);
     lv_bar_set_value(s_send_recv_rssi_bar, -130, LV_ANIM_OFF);
@@ -771,13 +996,13 @@ static void example_lvgl_show_send_recv(void)
 
     /* ---- TX / RX stats card ---- */
     lv_obj_t *stats_card = lv_obj_create(panel);
-    lv_obj_set_size(stats_card, 202, 62);
-    lv_obj_align_to(stats_card, rssi_card, LV_ALIGN_OUT_BOTTOM_MID, 0, 4);
+    lv_obj_set_size(stats_card, 202, 56);
+    lv_obj_align_to(stats_card, rssi_card, LV_ALIGN_OUT_BOTTOM_MID, 0, 3);
     lv_obj_set_style_radius(stats_card, 14, 0);
     lv_obj_set_style_bg_color(stats_card, lv_color_hex(0x12283a), 0);
     lv_obj_set_style_border_width(stats_card, 1, 0);
     lv_obj_set_style_border_color(stats_card, lv_color_hex(0x4fb3ff), 0);
-    lv_obj_set_style_pad_all(stats_card, 5, 0);
+    lv_obj_set_style_pad_all(stats_card, 3, 0);
     lv_obj_clear_flag(stats_card, LV_OBJ_FLAG_SCROLLABLE);
 
     /* TX label — top row, full width */

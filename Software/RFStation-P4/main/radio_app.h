@@ -11,6 +11,11 @@ typedef enum {
 } example_ui_mode_t;
 
 bool example_radio_available(uint8_t index);
+// Standalone settings. Enter USB control for a separate, temporary pair of plans.
+bool example_radio_set_frequency(uint8_t radio, uint32_t base_hz, uint32_t step_hz);
+void example_radio_get_frequency(uint8_t radio, uint32_t *base_hz, uint32_t *step_hz);
+uint32_t example_radio_channel_hz(uint8_t radio, uint8_t channel);
+uint8_t example_radio_last_channel(uint8_t radio);
 void example_radio_set_ui_mode(uint8_t mode);
 void example_radio_set_send_recv_channel(uint8_t channel);
 uint8_t example_radio_get_send_recv_channel(void);

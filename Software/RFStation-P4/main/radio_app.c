@@ -31,6 +31,24 @@ typedef struct {
 } scan_config_t;
 
 typedef struct {
+    uint32_t base_hz, step_hz;
+} frequency_plan_t;
+
+static const frequency_plan_t defaults[2] = {
+    {433000000u, 250000u}, {915000000u, 250000u}
+};
+static frequency_plan_t standalone[2], pc_plan[2];
+
+// Validate the full sum before narrowing. Even valid plans can have channels
+// outside the Si4464 bands, including holes in the middle of a requested scan.
+static uint32_t frequency(const frequency_plan_t *plan, uint8_t ch)
+{
+    if (ch >= CHANNELS) return 0;
+    uint64_t hz = plan->base_hz + (uint64_t)plan->step_hz * ch;
+    return hz <= UINT32_MAX && Si446x_frequencyDivider(hz) ? (uint32_t)hz : 0;
+}
+
+typedef struct {
     si446x_handle_t dev;
     uint8_t tuned, fixed_len;
     uint16_t sync;
@@ -108,6 +126,18 @@ static const scan_config_t *scan_settings(void)
     return screen == EXAMPLE_UI_MODE_PC ? &pc_scan : &scan;
 }
 
+static uint32_t active_frequency(uint8_t index, uint8_t ch)
+{
+    const frequency_plan_t *plans = screen == EXAMPLE_UI_MODE_PC ? pc_plan : standalone;
+    return index < 2 ? frequency(&plans[index], ch) : 0;
+}
+
+static bool custom_frequency(uint8_t index)
+{
+    return pc_plan[index].base_hz != defaults[index].base_hz ||
+           pc_plan[index].step_hz != defaults[index].step_hz;
+}
+
 // A route change invalidates old USB input, partial commands and old UI data.
 // A frame already on air is serviced to completion before touching that chip.
 static void change_route(void)
@@ -140,6 +170,7 @@ static void clear_usb(void)
 static void reset_stream(void)
 {
     clear_usb();
+    memcpy(pc_plan, defaults, sizeof(pc_plan));
     for (unsigned i = 0; i < 2; ++i) {
         if (radios[i].custom_profile) radios[i].restore_profile = true;
     }
@@ -174,9 +205,51 @@ uint8_t example_radio_get_dual_tx(void) { return dual_tx; }
 uint8_t example_radio_get_scanner_radio(void) { return scan.radio; }
 bool example_scanner_get_hold(void) { return scan.hold; }
 
+void example_radio_get_frequency(uint8_t index, uint32_t *base_hz, uint32_t *step_hz)
+{
+    if (base_hz) *base_hz = index < 2 ? standalone[index].base_hz : 0;
+    if (step_hz) *step_hz = index < 2 ? standalone[index].step_hz : 0;
+}
+
+uint32_t example_radio_channel_hz(uint8_t index, uint8_t ch)
+{
+    return index < 2 ? frequency(&standalone[index], ch) : 0;
+}
+
+uint8_t example_radio_last_channel(uint8_t index)
+{
+    if (index == BOTH) {
+        uint8_t a = example_radio_last_channel(0), b = example_radio_last_channel(1);
+        if (!standalone[0].step_hz) return b;
+        if (!standalone[1].step_hz) return a;
+        return a < b ? a : b;
+    }
+    if (index > 1 || !standalone[index].step_hz) return 0;
+    uint8_t last = 0;
+    while (last + 1 < CHANNELS && example_radio_channel_hz(index, last + 1)) ++last;
+    return last;
+}
+
+bool example_radio_set_frequency(uint8_t index, uint32_t base_hz, uint32_t step_hz)
+{
+    if (index > 1 || !example_radio_available(index) ||
+        !Si446x_frequencyDivider(base_hz) || step_hz > 841000000u) return false;
+    lock_controls();
+    // Retuning a live raw bridge could put queued bytes on a new carrier.
+    bool allowed = screen == EXAMPLE_UI_MODE_HOME && !pending_len;
+    if (allowed) {
+        standalone[index] = (frequency_plan_t){base_hz, step_hz};
+        channel = 0;
+        scan.first = 0;
+        scan.last = example_radio_last_channel(scan.radio);
+    }
+    unlock_controls();
+    return allowed;
+}
+
 void example_radio_set_send_recv_channel(uint8_t ch)
 {
-    if (ch >= CHANNELS) return;
+    if (ch > example_radio_last_channel(selected)) return;
     lock_controls();
     if (channel != ch) {
         channel = ch;
@@ -191,6 +264,7 @@ void example_radio_set_send_recv_radio(uint8_t index)
     lock_controls();
     if (selected != index) {
         selected = index;
+        if (channel > example_radio_last_channel(selected)) channel = 0;
         reset_stream();
     }
     unlock_controls();
@@ -213,6 +287,11 @@ void example_radio_set_scanner_radio(uint8_t index)
     lock_controls();
     if (scan.radio != index) {
         scan.radio = index;
+        uint8_t last = example_radio_last_channel(index);
+        if (scan.last > last) {
+            scan.first = 0;
+            scan.last = last;
+        }
         change_route();
     }
     unlock_controls();
@@ -220,7 +299,7 @@ void example_radio_set_scanner_radio(uint8_t index)
 
 bool example_scanner_set_range(uint8_t first, uint8_t last, uint16_t dwell_ms)
 {
-    if (first > last || last >= CHANNELS || dwell_ms < POLL_MS ||
+    if (first > last || last > example_radio_last_channel(scan.radio) || dwell_ms < POLL_MS ||
         dwell_ms > 1000 || dwell_ms % POLL_MS) return false;
     lock_controls();
     scan.first = first;
@@ -330,10 +409,14 @@ static void received(si446x_handle_t dev, uint8_t len, int16_t rssi, void *arg)
     }
     rx_bytes += len;
     if (screen == EXAMPLE_UI_MODE_PC) {
+        uint8_t index = r - radios;
         char line[48 + 2 * SI446X_MAX_PACKET_LEN];
-        int pos = snprintf(line, sizeof(line), "RX %u %u %d ", (unsigned)(r - radios), ch, rssi);
+        int pos = snprintf(line, sizeof(line), "RX %u %u %d ", index, ch, rssi);
         for (uint8_t i = 0; i < len; ++i) {
             pos += snprintf(line + pos, sizeof(line) - pos, "%02X", packet[i]);
+        }
+        if (custom_frequency(index)) {
+            pos += snprintf(line + pos, sizeof(line) - pos, " %" PRIu32, active_frequency(index, ch));
         }
         memcpy(line + pos, "\r\n", 2);
         enqueue(line, pos + 2);
@@ -351,6 +434,8 @@ static void invalid(si446x_handle_t dev, int16_t rssi, void *arg)
 
 void radio_app_init(void)
 {
+    memcpy(standalone, defaults, sizeof(standalone));
+    memcpy(pc_plan, defaults, sizeof(pc_plan));
     static const uint8_t config1[] = RADIO_CONFIGURATION_DATA_ARRAY_1;
     si446x_config_t config[2] = {
         { .spi_host = SPI2_HOST, .pin_mosi = 10, .pin_miso = 8, .pin_sclk = 9,
@@ -383,6 +468,14 @@ static uint8_t target_channel(uint8_t index)
     uint8_t rx = screen == EXAMPLE_UI_MODE_PC ? pc_radio : selected;
     if (!receiving() || (rx != BOTH && rx != index)) return NO_CHANNEL;
     return screen == EXAMPLE_UI_MODE_PC ? pc_channel : channel;
+}
+
+static bool arm_receiver(uint8_t index, uint8_t ch)
+{
+    if (index >= 2) return false;
+    uint32_t hz = active_frequency(index, ch);
+    si446x_handle_t dev = radios[index].dev;
+    return hz && Si446x_setFrequency(dev, hz) && Si446x_RX(dev, 0);
 }
 
 static void service_radios(void)
@@ -427,7 +520,7 @@ static void service_radios(void)
             Si446x_sleep(r->dev);
             r->tuned = NO_CHANNEL;
         } else {
-            r->tuned = Si446x_RX(r->dev, ch) ? ch : NO_CHANNEL;
+            r->tuned = arm_receiver(i, ch) ? ch : NO_CHANNEL;
             if (r->tuned == NO_CHANNEL) r->retry_after = now + 500;
         }
     }
@@ -456,7 +549,10 @@ static bool send_packet(uint8_t index, uint8_t ch, const uint8_t *data, uint8_t 
     if (screen == EXAMPLE_UI_MODE_SEND_RECV && radio_app_usb_locked()) return false;
     if (r->restore_profile) return false;
     si446x_state_t after = receiving() && r->tuned == ch ? SI446X_STATE_RX : SI446X_STATE_READY;
-    if (!Si446x_TX(r->dev, data, len, ch, after)) {
+    uint32_t hz = active_frequency(index, ch);
+    if (!hz || !Si446x_setFrequency(r->dev, hz) || atomic_load(&disconnected) ||
+        (screen == EXAMPLE_UI_MODE_SEND_RECV && radio_app_usb_locked()) ||
+        !Si446x_TX(r->dev, data, len, 0, after)) {
         r->tuned = NO_CHANNEL;
         return false;
     }
@@ -477,12 +573,14 @@ static void execute(const usb_command_t *cmd)
         char info[288];
         snprintf(info, sizeof(info),
                  "R0=%u R1=%u MODE=%s TX=%" PRIu32 " RX=%" PRIu32 " DROP=%" PRIu32
-                 " SD=%u LOG=%u MISSED=%" PRIu32 " P0=%u/%04X P1=%u/%04X\r\n",
+                 " SD=%u LOG=%u MISSED=%" PRIu32 " P0=%u/%04X P1=%u/%04X"
+                 " F0=%" PRIu32 "/%" PRIu32 " F1=%" PRIu32 "/%" PRIu32 "\r\n",
                  example_radio_available(0), example_radio_available(1),
                  scanning() ? "SCAN" : receiving() ? "RX" : pending_len ? "TX" : "IDLE",
                  tx_bytes, rx_bytes, dropped, scan_log_available(), scan_log_enabled(),
                  scan_log_dropped(), radios[0].fixed_len, radios[0].sync,
-                 radios[1].fixed_len, radios[1].sync);
+                 radios[1].fixed_len, radios[1].sync,
+                 pc_plan[0].base_hz, pc_plan[0].step_hz, pc_plan[1].base_hz, pc_plan[1].step_hz);
         reply(info);
         return;
     }
@@ -506,13 +604,37 @@ static void execute(const usb_command_t *cmd)
         return;
     }
     switch (cmd->type) {
+    case USB_CMD_FREQ:
+        if (pc_mode != PC_STOPPED) {
+            reply("ERR STOP FIRST\r\n");
+        } else if (!Si446x_frequencyDivider(cmd->base_hz)) {
+            reply("ERR FREQUENCY\r\n");
+        } else if (!Si446x_setFrequency(radios[index].dev, cmd->base_hz)) {
+            reply("ERR RADIO\r\n");
+        } else {
+            pc_plan[index] = (frequency_plan_t){cmd->base_hz, cmd->step_hz};
+            Si446x_sleep(radios[index].dev);
+            reply("OK\r\n");
+        }
+        break;
     case USB_CMD_SCAN:
+        for (unsigned ch = cmd->first; ch <= cmd->last; ++ch) {
+            if (!active_frequency(index, ch)) {
+                reply("ERR FREQUENCY\r\n");
+                return;
+            }
+        }
         pc_scan = (scan_config_t){index, cmd->first, cmd->last, cmd->dwell_ms, cmd->hold};
         pc_mode = PC_SCAN;
         change_route();
         service_radios();
         break;
     case USB_CMD_RX:
+        if (((index == BOTH || index == 0) && !active_frequency(0, cmd->channel)) ||
+            ((index == BOTH || index == 1) && !active_frequency(1, cmd->channel))) {
+            reply("ERR FREQUENCY\r\n");
+            break;
+        }
         pc_radio = index;
         pc_channel = cmd->channel;
         pc_mode = PC_RX;
@@ -520,7 +642,9 @@ static void execute(const usb_command_t *cmd)
         service_radios();
         break;
     case USB_CMD_TX:
-        if (pc_mode != PC_STOPPED && (pc_mode != PC_RX || target_channel(index) != cmd->channel ||
+        if (!active_frequency(index, cmd->channel)) {
+            reply("ERR FREQUENCY\r\n");
+        } else if (pc_mode != PC_STOPPED && (pc_mode != PC_RX || target_channel(index) != cmd->channel ||
                                       radios[index].tuned != cmd->channel)) {
             reply("ERR STOP FIRST\r\n");
         } else if (radios[index].fixed_len && cmd->len != radios[index].fixed_len) {
@@ -621,11 +745,16 @@ static bool take_sample(int64_t now, uint8_t *out_channel, int16_t *out_rssi)
     *out_channel = scan_ch;
     *out_rssi = peak;
     if (!settings->hold || peak > samples[scan_ch]) samples[scan_ch] = peak;
-    if (peak != SI446X_RSSI_INVALID) scan_log_sample(sweep, settings->radio, scan_ch, peak);
+    uint32_t hz = active_frequency(settings->radio, scan_ch);
+    if (peak != SI446X_RSSI_INVALID) scan_log_sample(sweep, settings->radio, scan_ch, peak, hz);
     if (screen == EXAMPLE_UI_MODE_PC) {
         char line[96];
-        snprintf(line, sizeof(line), "SCAN %" PRIu32 " %u %u %d %d\r\n",
-                 sweep, settings->radio, scan_ch, peak, samples[scan_ch]);
+        int n = snprintf(line, sizeof(line), "SCAN %" PRIu32 " %u %u %d %d",
+                         sweep, settings->radio, scan_ch, peak, samples[scan_ch]);
+        if (custom_frequency(settings->radio)) {
+            n += snprintf(line + n, sizeof(line) - n, " %" PRIu32, hz);
+        }
+        memcpy(line + n, "\r\n", 3);
         reply(line);
     }
     if (scan_ch == settings->last) {
@@ -637,7 +766,7 @@ static bool take_sample(int64_t now, uint8_t *out_channel, int16_t *out_rssi)
     peak = SI446X_RSSI_INVALID;
     // Tune immediately so the next poll samples the new channel after settling.
     if (r->tuned != scan_ch) {
-        r->tuned = Si446x_RX(r->dev, scan_ch) ? scan_ch : NO_CHANNEL;
+        r->tuned = arm_receiver(settings->radio, scan_ch) ? scan_ch : NO_CHANNEL;
     }
     dwell_end = r->tuned == scan_ch ? now + settings->dwell_ms : 0;
     return true;

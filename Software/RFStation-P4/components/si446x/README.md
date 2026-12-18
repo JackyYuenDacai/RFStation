@@ -13,7 +13,9 @@
 | 配置表 | [radio_config.h](include/radio_config.h) | [radio_config1.h](include/radio_config1.h) |
 | 信道 0 / 调制 | 433 MHz / OOK | 915 MHz / 2FSK |
 
-两份配置均使用 30 MHz 晶振、10 ksym/s 和 250 kHz 信道间隔。相同信道号对应不同频率。做收发测试时，应在对端选择相同的频段、调制、信道、同步字和包格式。
+两份配置均使用 30 MHz 晶振、10 ksym/s 和默认 250 kHz 信道间隔。R0 和 R1 可独立设置基频及步进，也可以设为同一频率。步进设为 0 时固定频率。做收发测试时，应在对端选择相同的载频、调制、同步字和包格式。
+
+`Si446x_setFrequency(dev, hz)` 按 [Si4464 数据手册表 14](https://www.silabs.com/documents/public/data-sheets/Si4464-63-61-60.pdf#page=32) 选择分频器，支持 119–159、177–319、353–479、705–960 MHz。驱动同步设置接收中频、发射频偏及 VCO 校准参数，回读寄存器确认写入。绝对频率模式下，应用先计算目标频率，再调用该函数，随后 `Si446x_RX` 和 `Si446x_TX` 的硬件信道参数必须为 0。写入中途失败时需重新设置频率后才能收发。实际工作频段还取决于板上匹配网络和天线。
 
 板上 SDN 未接到 MCU，配置填 `-1`。请确认实物的 SDN 在正常工作时为低电平，且 X3、X4 实装为 30 MHz。原理图中这两颗晶振的采购字段与标注值有冲突。详见 [Si4464 数据手册第 3.3.2 节及第 9 节](https://www.silabs.com/documents/public/data-sheets/Si4464-63-61-60.pdf)。
 

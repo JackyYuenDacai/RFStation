@@ -16,6 +16,7 @@
 typedef struct {
     uint64_t ms;
     uint32_t sweep;
+    uint32_t frequency_hz;
     uint8_t radio;
     uint8_t channel;
     int16_t rssi;
@@ -49,7 +50,8 @@ uint32_t scan_log_dropped(void)
     return atomic_load(&s_dropped);
 }
 
-void scan_log_sample(uint32_t sweep, uint8_t radio, uint8_t channel, int16_t rssi)
+void scan_log_sample(uint32_t sweep, uint8_t radio, uint8_t channel, int16_t rssi,
+                     uint32_t frequency_hz)
 {
     if (!scan_log_enabled()) {
         return;
@@ -57,6 +59,7 @@ void scan_log_sample(uint32_t sweep, uint8_t radio, uint8_t channel, int16_t rss
     sample_t sample = {
         .ms = (uint64_t)esp_timer_get_time() / 1000,
         .sweep = sweep, .radio = radio, .channel = channel, .rssi = rssi,
+        .frequency_hz = frequency_hz,
     };
     if (radio > 1 || channel > 63 || rssi == INT16_MIN ||
         xQueueSend(s_queue, &sample, 0) != pdTRUE) {
@@ -89,10 +92,9 @@ static bool write_batch(const sample_t *samples, size_t count)
     bool ok = prepare_csv(file);
     for (size_t i = 0; ok && i < count; ++i) {
         const sample_t *s = &samples[i];
-        uint32_t hz = (s->radio == 0 ? 433000000u : 915000000u) + s->channel * 250000u;
         ok = fprintf(file, "%" PRIu64 ",%" PRIu32 ",%u,%u,%" PRIu32 ",%d\n",
                      s->ms, s->sweep, (unsigned)s->radio, (unsigned)s->channel,
-                     hz, (int)s->rssi) >= 0;
+                     s->frequency_hz, (int)s->rssi) >= 0;
     }
     return fclose(file) == 0 && ok;
 }

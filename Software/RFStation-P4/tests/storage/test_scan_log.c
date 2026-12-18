@@ -89,23 +89,26 @@ int main(void)
     assert(!scan_log_init(true) && !size);
     fail_task = false;
     assert(scan_log_init(true) && scan_log_available() && !scan_log_enabled());
-    scan_log_sample(0, 0, 0, -90);
+    scan_log_sample(0, 0, 0, -90, 433000000);
     assert(!queued && !opens);
 
     assert(scan_log_set_enabled(true) && scan_log_set_enabled(true));
-    scan_log_sample(2, 0, 0, -91);
-    scan_log_sample(3, 1, 63, -82);
-    assert(queued == 2 && !opens);
+    scan_log_sample(2, 0, 0, -91, 433000000);
+    scan_log_sample(3, 1, 63, -82, 930750000);
+    // Later retuning of the same channel must not relabel queued measurements.
+    scan_log_sample(4, 0, 0, -93, 868123456);
+    scan_log_sample(4, 1, 63, -76, 433920000);
+    assert(queued == 4 && !opens);
     assert(scan_log_set_enabled(false));
-    scan_log_sample(4, 1, 0, -44);
+    scan_log_sample(4, 1, 0, -44, 915000000);
     run_worker_until_idle();
     assert(!queued && opens == 1 && !scan_log_dropped());
 
     assert(scan_log_set_enabled(true));
     for (unsigned i = 0; i < 64; ++i) {
-        scan_log_sample(5, 0, i, -64);
+        scan_log_sample(5, 0, i, -64, 433000000 + i * 250000);
     }
-    scan_log_sample(6, 0, 0, -60);
+    scan_log_sample(6, 0, 0, -60, 433000000);
     assert(queued == 64 && scan_log_dropped() == 1);
     run_worker_until_idle();
     FILE *file = fopen("SCAN.CSV", "rb");
@@ -114,6 +117,8 @@ int main(void)
     assert(!strcmp(line, "ms_since_boot,sweep,radio,channel,frequency_hz,rssi_dbm\n"));
     assert(fgets(line, sizeof(line), file) && !strcmp(line, "5000000000,2,0,0,433000000,-91\n"));
     assert(fgets(line, sizeof(line), file) && !strcmp(line, "5000000000,3,1,63,930750000,-82\n"));
+    assert(fgets(line, sizeof(line), file) && !strcmp(line, "5000000000,4,0,0,868123456,-93\n"));
+    assert(fgets(line, sizeof(line), file) && !strcmp(line, "5000000000,4,1,63,433920000,-76\n"));
     for (unsigned i = 0; i < 64; ++i) {
         char expected[128];
         snprintf(expected, sizeof(expected), "5000000000,5,0,%u,%u,-64\n", i, 433000000 + i * 250000);
@@ -126,7 +131,7 @@ int main(void)
     file = fopen("SCAN.CSV", "wb");
     assert(file && fputs("unrelated\n", file) >= 0);
     fclose(file);
-    scan_log_sample(6, 1, 0, -50);
+    scan_log_sample(6, 1, 0, -50, 915000000);
     run_worker_until_idle();
     assert(!scan_log_available() && !scan_log_enabled() && !scan_log_set_enabled(true));
     assert(scan_log_dropped() == 2);

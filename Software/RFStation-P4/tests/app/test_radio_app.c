@@ -10,6 +10,7 @@ static struct {
     unsigned log_samples;
     uint8_t last_log_radio, last_log_channel;
     int16_t last_log_rssi;
+    uint32_t last_log_hz;
     uint8_t in[512], out[8192];
     size_t unread, written, write_limit;
     uint32_t tx, rx, lost;
@@ -80,7 +81,7 @@ bool scan_log_set_enabled(bool enabled) { host.log_enabled = enabled; return tru
 bool scan_log_enabled(void) { return host.log_enabled; }
 uint32_t scan_log_dropped(void) { return 0; }
 
-void scan_log_sample(uint32_t sweeps, uint8_t id, uint8_t ch, int16_t rssi)
+void scan_log_sample(uint32_t sweeps, uint8_t id, uint8_t ch, int16_t rssi, uint32_t hz)
 {
     (void)sweeps;
     if (!host.log_enabled) return;
@@ -88,6 +89,7 @@ void scan_log_sample(uint32_t sweeps, uint8_t id, uint8_t ch, int16_t rssi)
     host.last_log_radio = id;
     host.last_log_channel = ch;
     host.last_log_rssi = rssi;
+    host.last_log_hz = hz;
 }
 
 bool tud_mounted(void) { return host.mounted; }
@@ -137,9 +139,10 @@ esp_err_t tinyusb_cdcacm_write_flush(tinyusb_cdcacm_itf_t itf, uint32_t timeout)
 
 static struct si446x_dev_s {
     si446x_config_t cfg;
-    uint8_t ch, fixed;
+    uint8_t fixed;
+    uint32_t hz;
     uint16_t sync;
-    bool armed, ready, failed, fail_tune;
+    bool armed, ready, failed, fail_tune, fail_freq;
     int16_t rssi;
     unsigned delay_sent;
     uint8_t tx[1024], packet[63];
@@ -184,13 +187,22 @@ uint8_t Si446x_sleep(si446x_handle_t dev)
     return 1;
 }
 
+uint8_t Si446x_setFrequency(si446x_handle_t dev, uint32_t hz)
+{
+    require_chip(dev);
+    assert(!dev->ready && Si446x_frequencyDivider(hz));
+    if (dev->fail_freq) return 0;
+    if (dev->hz != hz) dev->armed = false;
+    dev->hz = hz;
+    return 1;
+}
+
 uint8_t Si446x_RX(si446x_handle_t dev, uint8_t ch)
 {
     require_chip(dev);
-    assert(ch <= 63 && !dev->ready);
+    assert(ch == 0 && dev->hz && !dev->ready);
     if (dev->fail_tune) return 0;
     dev->armed = true;
-    dev->ch = ch;
     return 1;
 }
 
@@ -204,12 +216,11 @@ uint8_t Si446x_TX(si446x_handle_t dev, const void *payload, uint8_t len,
                   uint8_t ch, si446x_state_t after)
 {
     require_chip(dev);
-    assert(ch <= 63 && len > 0 && len <= SI446X_MAX_PACKET_LEN && !dev->ready);
+    assert(ch == 0 && dev->hz && len > 0 && len <= SI446X_MAX_PACKET_LEN && !dev->ready);
     if (dev->fixed && dev->fixed != len) return 0;
     assert(dev->n_tx + len <= sizeof(dev->tx));
     memcpy(dev->tx + dev->n_tx, payload, len);
     dev->n_tx += len;
-    dev->ch = ch;
     dev->ready = true;
     dev->armed = after == SI446X_STATE_RX;
     return 1;
@@ -441,7 +452,7 @@ static void test_stream(void)
     usb_input("stale", 5);
     example_radio_set_send_recv_radio(1);
     step(2);
-    assert(!chip[0].armed && chip[1].armed && chip[1].ch == 0);
+    assert(!chip[0].armed && chip[1].armed && chip[1].hz == 915000000);
     assert(!chip[0].n_tx && !chip[1].n_tx && !host.unread);
 
     // A single endpoint transfer spans multiple radio frames, including NUL bytes.
@@ -456,12 +467,12 @@ static void test_stream(void)
     example_radio_set_send_recv_radio(2);
     example_radio_set_send_recv_channel(42);
     step(2);
-    assert(chip[0].armed && chip[1].armed && chip[0].ch == 42 && chip[1].ch == 42);
+    assert(chip[0].armed && chip[1].armed && chip[0].hz == 443500000 && chip[1].hz == 925500000);
     command("TX 1 0 01\n"); // raw bytes here, never interpreted as a console command
     assert(chip[0].n_tx == 10 && !memcmp(chip[0].tx, "TX 1 0 01\n", 10));
     example_radio_set_dual_tx(1);
     command("Q");
-    assert(chip[1].tx[sizeof(payload)] == 'Q' && chip[1].ch == 42);
+    assert(chip[1].tx[sizeof(payload)] == 'Q' && chip[1].hz == 925500000);
 
     // Simulate a busy USB host, followed by writes that accept only two bytes.
     host.write_limit = 0;
@@ -524,7 +535,7 @@ static void test_scanner(void)
 
     example_radio_set_scanner_radio(1);
     step(1);
-    assert(chip[1].armed && chip[1].ch == 9 && !chip[0].armed);
+    assert(chip[1].armed && chip[1].hz == 917250000 && !chip[0].armed);
     next_chart();
     assert(host.last_channel == 9 && host.chart[9] == -80 && host.chart[10] == INT16_MIN);
     assert(host.last_log_radio == 1 && host.log_samples >= 4);
@@ -556,9 +567,9 @@ static void test_console(void)
     assert(strstr((char *)host.out, "ERR RADIO") && !strstr((char *)host.out, "OK"));
     chip[1].fail_tune = false;
     command("RX 2 12\r\n");
-    assert(chip[0].armed && chip[1].armed && chip[0].ch == 12 && chip[1].ch == 12);
+    assert(chip[0].armed && chip[1].armed && chip[0].hz == 436000000 && chip[1].hz == 918000000);
     command("TX 1 11 00\n"); // would silently change the listening channel
-    assert(strstr((char *)host.out, "ERR") && chip[1].n_tx == before && chip[1].ch == 12);
+    assert(strstr((char *)host.out, "ERR") && chip[1].n_tx == before && chip[1].hz == 918000000);
     inject(1, "12");
     step(3);
     assert(strstr((char *)host.out, "3132")); // packet hex
@@ -571,7 +582,7 @@ static void test_console(void)
     command("TX 1 63 A0");
     assert(chip[1].n_tx == before);
     command("B1\n");
-    assert(chip[1].ch == 63 && chip[1].n_tx == before + 2);
+    assert(chip[1].hz == 930750000 && chip[1].n_tx == before + 2);
     assert(strstr((char *)host.out, "SENT"));
     assert(chip[1].tx[before] == 0xA0 && chip[1].tx[before + 1] == 0xB1);
 
@@ -612,6 +623,86 @@ static void test_console(void)
     assert(!scan_log_enabled());
 }
 
+static void test_frequency(void)
+{
+    uint32_t base, spacing;
+    assert(!example_radio_set_frequency(2, 433920000, 0));
+    assert(!example_radio_set_frequency(0, 500000000, 0));
+    assert(!example_radio_set_frequency(0, 433920000, UINT32_MAX));
+    assert(example_radio_set_frequency(0, 959975000, 12500));
+    assert(example_radio_set_frequency(1, 315000000, 0));
+    example_radio_get_frequency(0, &base, &spacing);
+    assert(base == 959975000 && spacing == 12500);
+    assert(example_radio_last_channel(0) == 2 && example_radio_last_channel(1) == 0);
+    assert(example_radio_channel_hz(0, 2) == 960000000 && !example_radio_channel_hz(0, 3));
+    example_radio_set_scanner_radio(0);
+    assert(!example_scanner_set_range(0, 3, 20));
+    example_radio_set_ui_mode(EXAMPLE_UI_MODE_SEND_RECV);
+    example_radio_set_send_recv_radio(2);
+    step(2);
+    assert(chip[0].armed && chip[0].hz == 959975000 && chip[1].armed && chip[1].hz == 315000000);
+    assert(!example_radio_set_frequency(1, 433920000, 0));
+    assert(example_radio_last_channel(2) == 2);
+    example_radio_set_send_recv_channel(1);
+    step(2);
+    assert(chip[0].hz == 959987500 && chip[1].hz == 315000000);
+    example_radio_set_send_recv_channel(0);
+    example_radio_set_ui_mode(EXAMPLE_UI_MODE_PC);
+    command("STATUS\n");
+    assert(strstr((char *)host.out, "F0=433000000/250000 F1=915000000/250000"));
+    command("FREQ 0 868300000 0\n");
+    assert(!strcmp((char *)host.out, "OK\r\n"));
+    command("FREQ 1 433920000 12500\n");
+    assert(!strcmp((char *)host.out, "OK\r\n"));
+    command("FREQ 0 510000000 1\n");
+    assert(!strcmp((char *)host.out, "ERR FREQUENCY\r\n"));
+    command("RX 2 2\n");
+    assert(chip[0].armed && chip[0].hz == 868300000 && chip[1].armed && chip[1].hz == 433945000);
+    inject(0, "x");
+    step(1);
+    assert(strstr((char *)host.out, "78 868300000\r\n"));
+    command("FREQ 1 915000000 0\n");
+    assert(strstr((char *)host.out, "ERR STOP FIRST"));
+    inject(1, "abc");
+    step(2);
+    assert(strstr((char *)host.out, "616263 433945000\r\n"));
+    command("TX 1 2 0022\n");
+    assert(chip[1].hz == 433945000 && strstr((char *)host.out, "SENT"));
+    command("STOP\n");
+    command("LOG 1\n");
+    command("SCAN 1 1 1 5 1\n");
+    assert(strstr((char *)host.out, "SCAN 0 1 1 -95 -95 433932500\r\n"));
+    assert(host.last_log_hz == 433932500);
+    command("STOP\n");
+    // Both endpoints are valid, but the intermediate point is in the gap.
+    command("FREQ 0 479000000 113000000\n");
+    command("SCAN 0 0 2 5 1\n");
+    assert(strstr((char *)host.out, "ERR FREQUENCY") && !chip[0].armed);
+    command("RX 2 1\n");
+    assert(strstr((char *)host.out, "ERR FREQUENCY") && !chip[1].armed);
+    size_t before = chip[0].n_tx;
+    command("FREQ 0 433920000 536870912\n");
+    command("TX 0 8 AA\n"); // Would wrap to 433.92 MHz with a 32-bit intermediate.
+    assert(strstr((char *)host.out, "ERR FREQUENCY") && chip[0].n_tx == before);
+    chip[0].fail_freq = true;
+    command("FREQ 0 915000000 0\n");
+    assert(strstr((char *)host.out, "ERR RADIO"));
+    command("TX 0 0 00\n");
+    assert(strstr((char *)host.out, "ERR TX") && chip[0].n_tx == before);
+    chip[0].fail_freq = false;
+    command("STATUS\n");
+    assert(strstr((char *)host.out, "F0=433920000/536870912 F1=433920000/12500"));
+    command("RX 2 0\n");
+    assert(chip[0].armed && chip[1].armed && chip[0].hz == 433920000 && chip[1].hz == 433920000);
+    radio_app_usb_disconnected();
+    step(1);
+    command("STATUS\n");
+    assert(strstr((char *)host.out, "F0=433000000/250000 F1=915000000/250000"));
+    example_radio_set_ui_mode(EXAMPLE_UI_MODE_SEND_RECV);
+    step(2);
+    assert(chip[0].hz == 959975000 && chip[1].hz == 315000000);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2 && argv[1][0] >= '0' && argv[1][0] <= '3');
@@ -627,6 +718,7 @@ int main(int argc, char **argv)
         test_stream();
         test_scanner();
         test_console();
+        test_frequency();
     }
     printf("Application: radio mask %u passed\n", host.present);
     return 0;

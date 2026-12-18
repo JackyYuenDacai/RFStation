@@ -247,6 +247,24 @@ uint8_t Si446x_setupCallback(si446x_handle_t dev, uint16_t callbacks, uint8_t st
  */
 uint8_t Si446x_setPacketProfile(si446x_handle_t dev, uint8_t fixed_len, uint16_t sync_word);
 
+// Si4464 datasheet rev 1.4, table 14. Use /16 in the 235–239 MHz overlap.
+static inline uint8_t Si446x_frequencyDivider(uint32_t hz)
+{
+    if (hz >= 119000000 && hz <= 159000000) return 24;
+    if (hz >= 177000000 && hz <= 239000000) return 16;
+    if (hz >  239000000 && hz <= 319000000) return 12;
+    if (hz >= 353000000 && hz <= 479000000) return 8;
+    if (hz >= 705000000 && hz <= 960000000) return 4;
+    return 0;
+}
+
+/**
+ * @brief Program an absolute carrier for the station's 30 MHz OOK and 2FSK profiles.
+ * Hardware channel offsets are disabled. Pass channel 0 to RX/TX afterwards.
+ * Returns 0 on unsupported frequency, busy radio or I/O error.
+ */
+uint8_t Si446x_setFrequency(si446x_handle_t dev, uint32_t hz);
+
 /**
  * @brief Read payload bytes during cb_rxcomplete. Returns 1 on success, 0 on error.
  */

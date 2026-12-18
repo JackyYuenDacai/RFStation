@@ -4,11 +4,15 @@ using System.Text;
 
 namespace RFStation.Core;
 
-public sealed record PacketRow(DateTimeOffset Timestamp, bool Sent, int Radio, int Channel, int? Rssi, string Hex)
+public sealed record PacketRow(DateTimeOffset Timestamp, bool Sent, int Radio, int Channel, int? Rssi, string Hex,
+                               int FrequencyHz)
 {
+    public PacketRow(DateTimeOffset timestamp, bool sent, int radio, int channel, int? rssi, string hex)
+        : this(timestamp, sent, radio, channel, rssi, hex, Protocol.FrequencyHz(radio, channel)) { }
+
     public string Time => Timestamp.ToLocalTime().ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
     public string Label => $"{(Sent ? "TX" : "RX")}  R{Radio}";
-    public string Frequency => Capture.MHz(Radio, Channel);
+    public string Frequency => Capture.MHz(FrequencyHz);
     public string Signal => Rssi?.ToString(CultureInfo.InvariantCulture) ?? "—";
 }
 
@@ -25,8 +29,8 @@ public sealed class Capture
 
     public Capture() => Packets = new(packets);
 
-    public static string MHz(int radio, int channel) =>
-        (Protocol.FrequencyHz(radio, channel) / 1_000_000.0).ToString("F2", CultureInfo.InvariantCulture);
+    public static string MHz(int hz) => (hz / 1_000_000m).ToString("0.00####", CultureInfo.InvariantCulture);
+    public static string MHz(int radio, int channel) => MHz(Protocol.FrequencyHz(radio, channel));
 
     public void StartScan()
     {
@@ -55,7 +59,7 @@ public sealed class Capture
     {
         var csv = new StringBuilder("sweep,radio,channel,frequency_hz,rssi_dbm,peak_dbm\r\n");
         foreach (var s in readings)
-            csv.Append(CultureInfo.InvariantCulture, $"{s.Sweep},{s.Radio},{s.Channel},{Protocol.FrequencyHz(s.Radio, s.Channel)},{s.Rssi},{s.Peak}\r\n");
+            csv.Append(CultureInfo.InvariantCulture, $"{s.Sweep},{s.Radio},{s.Channel},{s.FrequencyHz},{s.Rssi},{s.Peak}\r\n");
         return csv.ToString();
     }
 
@@ -65,7 +69,7 @@ public sealed class Capture
         for (int i = packets.Count - 1; i >= 0; i--)
         {
             var p = packets[i];
-            csv.Append(CultureInfo.InvariantCulture, $"{p.Timestamp.UtcDateTime:O},{(p.Sent ? "TX" : "RX")},{p.Radio},{p.Channel},{Protocol.FrequencyHz(p.Radio, p.Channel)},{p.Rssi},{p.Hex}\r\n");
+            csv.Append(CultureInfo.InvariantCulture, $"{p.Timestamp.UtcDateTime:O},{(p.Sent ? "TX" : "RX")},{p.Radio},{p.Channel},{p.FrequencyHz},{p.Rssi},{p.Hex}\r\n");
         }
         return csv.ToString();
     }

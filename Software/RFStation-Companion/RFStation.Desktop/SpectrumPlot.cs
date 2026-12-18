@@ -5,6 +5,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
+using RFStation.Core;
 
 namespace RFStation.Desktop;
 
@@ -37,7 +38,8 @@ public sealed class SpectrumPlot : Control
     private static readonly Typeface LabelFont = new(FontFamily.Default);
     private readonly int[] _live = new int[64];
     private readonly int[] _peaks = new int[64];
-    private int _radio, _first, _last;
+    private int _first, _last;
+    public FrequencyPlan Plan { get; private set; }
     private int? _hover, _selected;
     private bool _showPeak = true;
     private Rect _plot;
@@ -48,7 +50,7 @@ public sealed class SpectrumPlot : Control
         Focusable = true;
         ClipToBounds = true;
         Cursor = new Cursor(StandardCursorType.Cross);
-        Reset(0, 0, 63);
+        Reset(FrequencyPlan.Default(0), 0, 63);
     }
 
     public event Action<int>? ChannelSelected;
@@ -59,18 +61,21 @@ public sealed class SpectrumPlot : Control
         set { _showPeak = value; InvalidateVisual(); }
     }
 
-    public void Reset(int radio, int first, int last)
+    public void Reset(FrequencyPlan plan, int first, int last)
     {
-        if (radio is < 0 or > 1) throw new ArgumentOutOfRangeException(nameof(radio));
         if (first is < 0 or > 63) throw new ArgumentOutOfRangeException(nameof(first));
         if (last < first || last > 63) throw new ArgumentOutOfRangeException(nameof(last));
-        (_radio, _first, _last) = (radio, first, last);
+        // Keep the plan that produced the trace, even after retuning either radio.
+        (Plan, _first, _last) = (plan, first, last);
         Array.Fill(_live, Missing);
         Array.Fill(_peaks, Missing);
         _hover = _selected = null;
         _axisLabels.Clear();
         InvalidateVisual();
     }
+
+    public bool Accepts(ScanSample sample) =>
+        sample.Channel >= _first && sample.Channel <= _last && Plan.FrequencyHz(sample.Channel) == sample.FrequencyHz;
 
     public void Add(int channel, int liveDbm, int peakDbm)
     {
@@ -93,8 +98,7 @@ public sealed class SpectrumPlot : Control
 
     private double Y(int dbm) => _plot.Bottom - _plot.Height * (Math.Clamp(dbm, -130, -10) + 130) / 120.0;
 
-    private string Frequency(int ch) =>
-        ((_radio == 0 ? 433 : 915) + 0.25 * ch).ToString("F2", CultureInfo.InvariantCulture);
+    private string Frequency(int ch) => Capture.MHz(Plan.FrequencyHz(ch));
 
     private void Label(DrawingContext dc, string text, double x, double y, Brush color,
                        TextAlignment align = TextAlignment.Left, double size = 12)
@@ -113,13 +117,13 @@ public sealed class SpectrumPlot : Control
     public override void Render(DrawingContext dc)
     {
         dc.DrawRectangle(Card, null, new Rect(Bounds.Size));
-        if (Bounds.Width < 150 || Bounds.Height < 88)
+        if (Bounds.Width < 200 || Bounds.Height < 88)
         {
             _plot = default;
             return;
         }
 
-        _plot = new Rect(56, 27, Bounds.Width - 85, Bounds.Height - 58);
+        _plot = new Rect(70, 27, Bounds.Width - 113, Bounds.Height - 58);
         DrawAxes(dc);
         if (_selected is int selected)
             dc.DrawLine(SelectedLine, new Point(X(selected), _plot.Top), new Point(X(selected), _plot.Bottom));
@@ -132,7 +136,8 @@ public sealed class SpectrumPlot : Control
     private void DrawAxes(DrawingContext dc)
     {
         Label(dc, "dBm", 6, 8, Muted, size: 11);
-        Label(dc, "MHz", 6, _plot.Bottom + 18, Muted, size: 11);
+        bool fixedChannels = Plan.StepHz == 0 && _first != _last;
+        Label(dc, fixedChannels ? "CH" : "MHz", 6, _plot.Bottom + 18, Muted, size: 11);
         int rows = _plot.Height switch { >= 156 => 6, >= 104 => 4, >= 78 => 3, >= 52 => 2, _ => 1 };
         for (int i = 0; i <= rows; i++)
         {
@@ -141,13 +146,14 @@ public sealed class SpectrumPlot : Control
             dc.DrawLine(Grid, new Point(_plot.Left, y), new Point(_plot.Right, y));
             Label(dc, value.ToString(CultureInfo.InvariantCulture), _plot.Left - 10, y, Muted, TextAlignment.Right);
         }
-        int columns = Math.Min(_last - _first, Math.Clamp((int)(_plot.Width / 82), 1, 10));
+        int columns = Math.Min(_last - _first, Math.Clamp((int)(_plot.Width / 100), 1, 10));
         for (int i = 0; i <= columns; i++)
         {
             int ch = _first + (int)Math.Round((_last - _first) * (double)i / Math.Max(1, columns));
             double x = X(ch);
             dc.DrawLine(Grid, new Point(x, _plot.Top), new Point(x, _plot.Bottom));
-            Label(dc, Frequency(ch), x, _plot.Bottom + 18, Muted, TextAlignment.Center);
+            string label = fixedChannels ? ch.ToString(CultureInfo.InvariantCulture) : Frequency(ch);
+            Label(dc, label, x, _plot.Bottom + 18, Muted, TextAlignment.Center);
         }
     }
 
@@ -199,7 +205,7 @@ public sealed class SpectrumPlot : Control
             dc.DrawLine(CursorLine, new Point(_plot.Left, y), new Point(_plot.Right, y));
             dc.DrawEllipse(Card, Trace, new Point(x, y), 4, 4);
         }
-        const double width = 142;
+        const double width = 178;
         double height = ShowPeak ? 78 : 58;
         double left = Math.Clamp(x + 16 + width < Bounds.Width ? x + 16 : x - 16 - width, 4, Bounds.Width - width - 4);
         double top = Math.Clamp(y - height / 2, 4, Bounds.Height - height - 4);

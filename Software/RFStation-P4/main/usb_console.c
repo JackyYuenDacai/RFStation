@@ -8,18 +8,19 @@ const char usb_console_help[] =
     "RX <0|1|2=both> <channel>\r\n"
     "TX <radio> <channel> <hex payload 1-63 bytes>\r\n"
     "PROFILE <radio> <0=variable|1-63=fixed> <sync e.g. B42B>\r\n"
-    "Radio 0=433 MHz, 1=915 MHz. Channels 0-63. Dwell 5-1000 ms in steps of 5.\r\n";
+    "FREQ <radio> <base_hz> <step_hz, 0=fixed>\r\n"
+    "Radio 0=433 MHz, 1=915 MHz by default. Channels 0-63. Dwell 5-1000 ms in steps of 5.\r\n";
 
-// All numeric arguments have a maximum of 1000, so checking each digit
-// before the next multiply also bounds the intermediate result.
+// Reject oversized Hz values before multiplying, even for long digit strings.
 static int decimal(const char *s, int max)
 {
     int value = 0;
     if (!*s) return -1;
     for (; *s; ++s) {
         if (*s < '0' || *s > '9') return -1;
-        value = value * 10 + (*s - '0');
-        if (value > max) return -1;
+        int digit = *s - '0';
+        if (value > max / 10 || (value == max / 10 && digit > max % 10)) return -1;
+        value = value * 10 + digit;
     }
     return value;
 }
@@ -69,6 +70,16 @@ static int parse_line(char *line, usb_command_t *out)
         if (enabled < 0) return -1;
         cmd.type = USB_CMD_LOG;
         cmd.enabled = enabled != 0;
+    } else if (n == 4 && strcmp(args[0], "FREQ") == 0) {
+        int radio = decimal(args[1], 1);
+        int base = decimal(args[2], 960000000);
+        int step = decimal(args[3], 841000000);
+        // The radio application checks the supported bands and individual channels.
+        if (radio < 0 || base < 119000000 || step < 0) return -1;
+        cmd.type = USB_CMD_FREQ;
+        cmd.radio = (uint8_t)radio;
+        cmd.base_hz = (uint32_t)base;
+        cmd.step_hz = (uint32_t)step;
     } else if (n == 6 && strcmp(args[0], "SCAN") == 0) {
         int radio = decimal(args[1], 1);
         int first = decimal(args[2], 63);

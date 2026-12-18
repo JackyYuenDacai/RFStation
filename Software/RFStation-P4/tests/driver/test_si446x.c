@@ -424,6 +424,74 @@ static void test_profile(bool second)
     check_released();
 }
 
+static void test_tuning(bool second)
+{
+    si446x_config_t cfg = setup(second);
+    si446x_handle_t dev = Si446x_init(&cfg);
+    const uint8_t payload = 0xa5;
+    CHECK(dev && !Si446x_setFrequency(NULL, 433920000));
+    // Include divider overlap, fractional rollover to an integer and all band edges.
+    const struct { uint32_t hz; uint8_t div, band; } vectors[] = {
+        {433000000, 8, 2}, {915000000, 4, 0}, {119000000, 24, 5}, {159000000, 24, 5},
+        {177000000, 16, 4}, {239000000, 16, 4}, {239000001, 12, 3}, {315000000, 12, 3},
+        {319000000, 12, 3}, {353000000, 8, 2}, {433920000, 8, 2}, {479000000, 8, 2},
+        {705000000, 4, 0}, {868300001, 4, 0}, {914999999, 4, 0}, {960000000, 4, 0}
+    };
+    for (unsigned i = 0; i < sizeof(vectors) / sizeof(vectors[0]); ++i) {
+        uint32_t hz = vectors[i].hz;
+        int div = vectors[i].div;
+        CHECK(Si446x_setFrequency(dev, hz));
+        CHECK(chip.prop[0x2051] == (0x08 | vectors[i].band));
+        CHECK(!chip.prop[0x4004] && !chip.prop[0x4005]);
+        CHECK(chip.prop[0x4006] == 0x20 && chip.prop[0x4007] == 256 - div / 4);
+        int frac = (chip.prop[0x4001] << 16) | (chip.prop[0x4002] << 8) | chip.prop[0x4003];
+        CHECK(frac >= 524288 && frac < 1048576);
+        // Decode actual register bytes independently. Maximum error is half a PLL step.
+        double unit = 60000000.0 / (div * 524288);
+        double actual = (chip.prop[0x4000] * 524288 + frac) * unit;
+        CHECK(actual >= hz - unit / 2 && actual <= hz + unit / 2);
+        int offset = (chip.prop[0x201b] << 16) | (chip.prop[0x201c] << 8) | chip.prop[0x201d];
+        CHECK((offset - 262144) * unit == -468750.0);
+        int dev_word = (chip.prop[0x200a] << 16) | (chip.prop[0x200b] << 8) | chip.prop[0x200c];
+        double expected = second ? 20000 : 0;
+        CHECK(dev_word * unit >= expected - unit / 2 && dev_word * unit <= expected + unit / 2);
+        CHECK(chip.prop[0x2000] == (second ? 2 : 1));
+        CHECK((chip.prop[0x202e] & 0x80) == (second ? 0x80 : 0));
+        CHECK(!(chip.prop[0x2032] & 0x40));  // PLL feedback remains disabled.
+        if (div == (second ? 4 : 8)) {  // Original WDS filter coefficients
+            CHECK(chip.prop[0x202f] == (second ? 0x0f : 0x57));
+            CHECK(chip.prop[0x2030] == (second ? 0x16 : 0x0d));
+            CHECK(chip.prop[0x2031] == (second ? 0xfe : 0x11));
+        }
+        CHECK(Si446x_RX(dev, 0) && chip.channel == 0);
+    }
+    const uint32_t invalid[] = { 0, 118999999, 159000001, 176999999, 319000001, 352999999,
+                                479000001, 500000000, 704999999, 960000001, UINT32_MAX };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+        CHECK(!Si446x_setFrequency(dev, invalid[i]));
+    CHECK(!Si446x_RX(dev, 1));
+    CHECK(!Si446x_TX(dev, &payload, 1, 1, SI446X_STATE_RX));
+    CHECK(Si446x_TX(dev, &payload, 1, 0, SI446X_STATE_RX));
+    CHECK(!Si446x_setFrequency(dev, 315000000));
+    chip.state = SI446X_STATE_RX;
+    chip.pending = SENT;
+    CHECK(Si446x_SERVICE(dev));
+    // Failure after changing divider, and failure reading back the carrier.
+    chip.fail_command = SI446X_CMD_SET_PROPERTY;
+    chip.skip_fail_matches = 1;
+    CHECK(!Si446x_setFrequency(dev, 315000000));
+    chip.fail_command = 0;
+    CHECK(!Si446x_RX(dev, 0) && !Si446x_TX(dev, &payload, 1, 0, SI446X_STATE_RX));
+    CHECK(Si446x_setFrequency(dev, 960000000) && chip.prop[0x2051] == 0x08);
+    chip.fail_command = SI446X_CMD_GET_PROPERTY;
+    CHECK(!Si446x_setFrequency(dev, 433920000));
+    chip.fail_command = 0;
+    CHECK(!Si446x_TX(dev, &payload, 1, 0, SI446X_STATE_RX));
+    CHECK(Si446x_setFrequency(dev, 433920000) && Si446x_RX(dev, 0));
+    Si446x_deinit(dev);
+    check_released();
+}
+
 static void test_packet_switching(void)
 {
     si446x_config_t cfg = setup(false);
@@ -484,8 +552,10 @@ int main(void)
     test_runtime_failures();
     test_profile(false);
     test_profile(true);
+    test_tuning(false);
+    test_tuning(true);
     test_packet_switching();
     puts("Si446x PASS: initialization and I/O errors, both radios, 1-63 byte TX/RX,"
-         " invalid frames, fixed/variable framing and sync changes");
+         " invalid frames, framing, sync, frequency dividers and tuning recovery");
     return 0;
 }

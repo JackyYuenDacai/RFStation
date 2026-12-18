@@ -8,14 +8,26 @@ Choose **Scanner** for a standalone sweep, **Send & Recv** for a binary USB brid
 
 The [board defaults](sdkconfig.defaults.esp32p4) target ESP32-P4 revision 1.x with 8 MB flash, 80 MHz HEX PSRAM, a 240 × 320 i80 display and CST816 touch. Verify the silicon revision before flashing. ESP-IDF builds for P4 revision 3.x use a different revision selection.
 
-| Radio | SPI | Channel 0 | Modulation | Channel 63 |
+| Radio | SPI | Default channel 0 | Modulation | Default channel 63 |
 |---|---|---:|---|---:|
 | [R0](components/si446x/include/radio_config.h) | SPI2 | 433 MHz | OOK | 448.75 MHz |
 | [R1](components/si446x/include/radio_config1.h) | SPI3 | 915 MHz | 2FSK | 930.75 MHz |
 
-Both Si4464 profiles use 10,000 symbols/s. Nominal channel frequency is the base frequency plus `channel × 250 kHz`. Channel numbers run from 0 through 63. Use a peer with matching band, modulation, channel, sync word, framing and CRC for packet tests.
+Both Si4464 profiles use 10,000 symbols/s. Each defaults to a 250 kHz step. Use a peer with matching carrier, modulation, sync word, framing and CRC for packet tests.
 
 **Before bring-up**, verify that X3 and X4 are 30 MHz. The [RF schematic](../../Hardware/RFStation-Core/RF.SchDoc) shows 30 MHz values but 40 MHz purchasing metadata. The firmware has no GPIO control of either SDN input. Check that both chips have SDN held low in operation as described in the [Si4464 datasheet, §3.3.2](https://www.silabs.com/documents/public/data-sheets/Si4464-63-61-60.pdf#page=21). See the [board pin map](../../README.md#pin-assignments-esp32-p4) for wiring.
+
+## Tune each radio
+
+On **Home → Tuning**, select R0 or R1. Enter **Base MHz** and **Step kHz** using the keypad and tap **Apply**. Repeat for the other radio. For example, set R0 to `433.920` with a step of `0` and R1 to `868.300` with a step of `12.5`. On channel 2, R0 stays at 433.920 MHz while R1 uses 868.325 MHz. Set both steps to zero for two fixed frequencies. You can also give them the same frequency. R0 retains OOK and R1 retains 2FSK, so equal frequencies alone do not make their packet formats compatible.
+
+Handheld settings last until reboot. **Reset** loads the selected radio’s defaults for review. Tap **Apply** to use them. Applying a change returns the raw bridge to channel 0 and resets the scanner range. USB control starts with independent defaults and leaves the handheld settings intact.
+
+The [Si4464 datasheet, table 14](https://www.silabs.com/documents/public/data-sheets/Si4464-63-61-60.pdf#page=32) specifies **119–159, 177–319, 353–479 and 705–960 MHz**. Endpoints are included. These are chip tuning ranges. The RF matching networks and antennas on a physical unit can limit sensitivity and usable transmit bands. Verify the board, antennas and permitted frequencies before transmitting.
+
+The requested frequency in Hz is `base_hz + channel × step_hz`. The firmware checks every requested channel, including intermediate scan points. The handheld scanner limits channels to the consecutive valid range from channel 0. USB accepts channel indices 0–63 with a step from 0 through 841000000 Hz. A zero step maps every index to the base, useful for dual reception.
+
+Displayed and logged values are nominal requests in whole Hz. The PLL rounds to its nearest setting, with a step of about 4.8–28.6 Hz depending on the band at 30 MHz reference. Crystal tolerance introduces additional error. Register readback verifies programming. Measuring RF output requires test equipment.
 
 ## Build and flash
 
@@ -63,6 +75,8 @@ When leaving USB control with a serial session open, the device sends `RFSTATION
 ```powershell
 python -m pip install pyserial
 python tools/rfstation.py --port COM6 status
+python tools/rfstation.py --port COM6 scan --radio 1 --freq 1 433920000 12500 --last 15 > tuned.csv
+python tools/rfstation.py --port COM6 rx --radio both --freq 0 433920000 0 --freq 1 868300000 0 --count 5
 python tools/rfstation.py --port COM6 scan --radio 0 --first 0 --last 63 --dwell 80 --hold --sweeps 3 > sweep.csv
 python tools/rfstation.py --port COM6 rx --radio both --channel 0 --count 5 --timeout 30
 ```
@@ -76,13 +90,14 @@ Open the CDC port at 230400 baud with DTR asserted. Terminals at 115200 also wor
 | Command | Behavior and response |
 |---|---|
 | `HELP` | Returns a multiline command summary. |
-| `STATUS` | Returns one line with radio availability, mode, byte counters, SD state and both packet profiles. |
+| `STATUS` | Returns one line with radio availability, mode, byte counters, SD state, packet profiles and frequency settings. |
+| `FREQ <radio> <base_hz> <step_hz>` | While idle, programs one radio and checks the register values. Returns `OK`. Use `FREQ 0 433920000 0` for a fixed 433.92 MHz carrier. |
 | `SCAN <radio> <first> <last> <dwell_ms> <hold>` | Returns `OK` after tuning, then continuous `SCAN` records. Use one radio, an inclusive ascending range, dwell of 5–1000 ms in steps of 5 and hold `0` or `1`. |
 | `RX <radio> <channel>` | Returns `OK` after tuning, then one `RX` record per valid packet. Radio `2` selects both receivers for this command only. |
 | `TX <radio> <channel> <hex>` | Sends 1–63 bytes encoded as contiguous hex pairs. `OK TX` acknowledges submission. Wait for `SENT` or `ERR TX` before sending another packet. |
 | `PROFILE <radio> <length> <sync>` | While idle, sets the packet format and a four-digit hex sync word. Returns `OK`. |
 | `LOG <0 or 1>` | Disables or enables SD scan logging. Returns `OK` or `ERR SD`. |
-| `STOP` | Returns `OK`, stops the current scan or receive session and disables logging. Keeps the session's packet profiles. |
+| `STOP` | Returns `OK`, stops the current scan or receive session and disables logging. Keeps the session's packet profiles and tuning. |
 
 Radio arguments are `0` or `1` unless specified otherwise. Send `STOP` before changing profiles, transmitting during a scan, or transmitting outside an active receive selection. While receiving, TX is allowed on an armed radio at its current channel. `SENT` confirms local transmission only. Verify reception separately at the peer.
 
@@ -93,14 +108,19 @@ The default profile is `0 B42B`. Length `0` selects a one-byte payload length pr
 Example lines for each response type follow.
 
 ```text
-R0=1 R1=1 MODE=IDLE TX=0 RX=0 DROP=0 SD=1 LOG=0 MISSED=0 P0=0/B42B P1=0/B42B
+R0=1 R1=1 MODE=IDLE TX=0 RX=0 DROP=0 SD=1 LOG=0 MISSED=0 P0=0/B42B P1=0/B42B F0=433000000/250000 F1=915000000/250000
 SCAN 2 0 7 -88 -73
 RX 1 7 -82 48656C6C6F
+SCAN 0 1 1 -81 -81 433932500
+RX 0 0 -73 4869 433920000
 ```
 
 - `R0` and `R1` indicate successful initialization. `TX` and `RX` count completed transmit and received payload bytes. `DROP` counts discarded bytes. `SD` indicates logger availability, `LOG` indicates recording, and `MISSED` counts missed SD records. `P0` and `P1` show length and sync word.
 - `SCAN` gives the zero-based sweep, radio, channel, dwell RSSI and displayed RSSI in dBm. The final reading is the held peak when enabled. `-32768` means unavailable.
 - `RX` gives radio, channel, packet RSSI in dBm and the payload in hexadecimal.
+- `F0` and `F1` give the two USB base frequencies and steps as `Hz/Hz`. For a radio with custom settings, `SCAN` and `RX` append the nominal frequency in Hz. Default plans retain the original record format. Leaving USB control, dropping DTR or unplugging restores the USB defaults.
+
+An unsupported band or computed channel returns `ERR FREQUENCY`. A failed register write or readback returns `ERR RADIO` on `FREQ` and leaves the previous plan selected. Confirm with `STATUS` before starting the next operation.
 
 `ERR COMMAND` indicates malformed input. `ERR RADIO` indicates an unavailable radio or a tuning failure. `ERR BUSY` means a TX is pending. For `ERR STOP FIRST`, send `STOP` before changing operation. For `ERR LENGTH`, check the fixed packet length. For `ERR PROFILE`, reapply the full profile before retrying.
 

@@ -42,6 +42,13 @@ static void test_valid_commands(void)
     assert(cmd.enabled);
     accept("LOG 0", USB_CMD_LOG);
     assert(!cmd.enabled);
+    accept("FREQ 0 119000000 841000000", USB_CMD_FREQ);
+    assert(cmd.radio == 0 && cmd.base_hz == 119000000 && cmd.step_hz == 841000000);
+    accept("FREQ 1 960000000 0", USB_CMD_FREQ);
+    assert(cmd.radio == 1 && cmd.base_hz == 960000000 && cmd.step_hz == 0);
+    feed("FREQ 1 4339");
+    accept("20000 12500", USB_CMD_FREQ);
+    assert(cmd.radio == 1 && cmd.base_hz == 433920000 && cmd.step_hz == 12500);
     accept("SCAN 1 0 63 1000 1", USB_CMD_SCAN);
     assert(cmd.radio == 1 && cmd.first == 0 && cmd.last == 63 && cmd.dwell_ms == 1000 && cmd.hold);
     accept("SCAN 0 5 5 5 0", USB_CMD_SCAN);
@@ -80,6 +87,11 @@ static void test_invalid_commands(void)
         "TX 1 0 00;", "TX 1 0 01 02", "TX 1 4294967296 55", "TX 1 0 00 STOP",
         "PROFILE 2 0 B42B", "PROFILE 1 64 B42B", "PROFILE 0 -1 1234", "PROFILE 0 1 123",
         "PROFILE 0 1 01234", "PROFILE 0 1 12G4", "PROFILE 1 1 1234 extra",
+        "FREQ 2 433920000 0", "FREQ 0 433920000", "FREQ 0 433920000 0 extra",
+        "FREQ 1 118999999 0", "FREQ 1 960000001 0", "FREQ 1 119000000 841000001",
+        "FREQ 0 433.92 0", "FREQ 0 433920000 -1", "FREQ 0 433920000 5k",
+        "FREQ 0 4728887296 0", "FREQ 0 433920000 4294967296",
+        "FREQ 1 999999999999999999999999999999999999999 0",
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) reject(bad[i]);
     feed("TX 0 0 ");
@@ -115,8 +127,10 @@ int main(void)
     test_valid_commands();
     test_invalid_commands();
     test_line_recovery();
-    assert(strlen(usb_console_help) >= 2);
+    assert(strstr(usb_console_help, "FREQ <radio> <base_hz>"));
+    assert(strstr(usb_console_help, "\r\nRadio 0="));
+    assert(strlen(usb_console_help) <= 384); // Minimum space reserved for a console reply.
     assert(strcmp(usb_console_help + strlen(usb_console_help) - 2, "\r\n") == 0);
-    puts("USB console: all 8 commands, bounds, fragmentation and line recovery passed");
+    puts("USB console: all 9 commands, bounds, fragmentation and line recovery passed");
     return 0;
 }

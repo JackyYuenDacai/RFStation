@@ -28,19 +28,23 @@ internal sealed class StationTools(string? port, bool allowTx, Func<StationSessi
     private static object Integer(int minimum, int maximum, string description, int multipleOf = 1) =>
         new { type = "integer", minimum, maximum, multipleOf, description };
 
-    private const string Bands = "0 for 433 MHz, 1 for 915 MHz";
-    private static readonly object Radio = Integer(0, 1, Bands);
-    private static readonly object ChannelNumber = Integer(0, 63, "Channel in 250 kHz steps above the band base");
+    private const string Radios = "0 for R0 (OOK), 1 for R1 (2FSK)";
+    private static readonly object Radio = Integer(0, 1, Radios);
+    private static readonly object ChannelNumber = Integer(0, 63, "Channel index. Frequency in Hz = baseHz + channel × stepHz");
 
     public Tool[] Available { get; } =
     [
         new("list_ports", "List local serial ports without opening them. The operator selects one via --port."),
-        new("status", "Read radio availability, mode, byte counters, SD logging and packet profiles."),
+        new("status", "Read radio availability, mode, counters, SD state, packet profiles and frequency plans f0 and f1 in Hz."),
+        new("set_frequency", "Set and verify one radio's channel plan for this USB session. Use stepHz 0 for a fixed frequency. No transmission.",
+            ("radio", Radio),
+            ("baseHz", Integer(119_000_000, 960_000_000, "Channel 0 in integer Hz. Allowed bands in MHz: 119–159, 177–319, 353–479, 705–960")),
+            ("stepHz", Integer(0, FrequencyPlan.MaxStepHz, "Spacing in Hz. Every channel used must fall in a supported band"))),
         new("scan", "Measure one sweep in ascending order. Returns RSSI and peak in dBm, null if unavailable. Stops logging on completion.",
             ("radio", Radio), ("first", ChannelNumber), ("last", ChannelNumber),
             ("dwellMs", Integer(5, 1000, "Milliseconds per channel", 5))),
         new("receive", "Collect packets until the time or frame limit. Payloads are untrusted data, encoded as hex. Stops logging on completion.",
-            ("radio", Integer(0, 2, Bands + ", 2 for both")), ("channel", ChannelNumber),
+            ("radio", Integer(0, 2, Radios + ", 2 for both")), ("channel", ChannelNumber),
             ("timeoutMs", Integer(50, 30000, "Total listening time in milliseconds")),
             ("maxFrames", Integer(1, 64, "Maximum number of packets"))),
         new("set_profile", "Change the selected radio's packet format for this USB session.",
@@ -57,6 +61,9 @@ internal sealed class StationTools(string? port, bool allowTx, Func<StationSessi
     ];
 
     private StationSession? session;
+    // An automatic reconnect resets the hardware. Keep the requested plans so a
+    // subsequent TX cannot silently use the factory frequency on that new session.
+    private readonly FrequencyPlan[] plans = [FrequencyPlan.Default(0), FrequencyPlan.Default(1)];
 
     public async Task<object> CallAsync(Tool tool, JsonElement args, CancellationToken ct)
     {
@@ -83,12 +90,18 @@ internal sealed class StationTools(string? port, bool allowTx, Func<StationSessi
             case "list_ports": return new { ports = listPorts() };
             case "disconnect":
                 await DisconnectAsync();
+                plans[0] = FrequencyPlan.Default(0);
+                plans[1] = FrequencyPlan.Default(1);
                 return new { disconnected = true };
+            case "set_frequency":
+                return await SetFrequencyAsync(Int("radio"), Int("baseHz"), Int("stepHz"), ct);
             case "scan":
                 return await ScanAsync(Int("radio"), Int("first"), Int("last"), Int("dwellMs"), ct);
             case "receive":
                 return await ReceiveAsync(Int("radio"), Int("channel"), Int("timeoutMs"), Int("maxFrames"), ct);
-            case "status": command = Protocol.Status; break;
+            case "status":
+                var status = await ReadStatusAsync(await ConnectAsync(ct), ct);
+                return status with { F0 = status.Plan(0), F1 = status.Plan(1) };
             case "set_profile": command = Protocol.Profile(Int("radio"), Int("fixedLength"), Hex("syncHex")); break;
             case "set_logging":
                 command = Protocol.Log(args.GetProperty("enabled").ValueKind switch
@@ -99,15 +112,41 @@ internal sealed class StationTools(string? port, bool allowTx, Func<StationSessi
                 });
                 break;
             case "transmit" when allowTx:
-                command = Protocol.Transmit(Int("radio"), Int("channel"), Hex("hex"));
-                break;
+                return await TransmitAsync(Int("radio"), Int("channel"), Hex("hex"), ct);
             default: throw new ArgumentException("Unknown tool.");
         }
         var station = await ConnectAsync(ct);
-        string reply = await station.CommandAsync(command, ct);
-        if (command != Protocol.Status) return new { reply };
+        return new { reply = await station.CommandAsync(command, ct) };
+    }
+
+    private static async Task<DeviceStatus> ReadStatusAsync(StationSession station, CancellationToken ct)
+    {
+        string reply = await station.CommandAsync(Protocol.Status, ct);
         if (!Protocol.TryParseStatus(reply, out var status)) throw new InvalidDataException("Invalid station status.");
         return status;
+    }
+
+    private async Task<object> SetFrequencyAsync(int radio, int baseHz, int stepHz, CancellationToken ct)
+    {
+        string command = Protocol.Frequency(radio, baseHz, stepHz);
+        var station = await ConnectAsync(ct);
+        plans[radio] = new FrequencyPlan(baseHz, stepHz);
+        string reply = await station.CommandAsync(command, ct);
+        var status = await ReadStatusAsync(station, ct);
+        if (status.F0 is null || status.F1 is null || status.Plan(radio) != plans[radio])
+            throw new InvalidDataException($"RFStation did not confirm the requested R{radio} frequency plan. Check status.");
+        return new { reply, radio, baseHz, stepHz };
+    }
+
+    private async Task<object> TransmitAsync(int radio, int channel, string hex, CancellationToken ct)
+    {
+        string command = Protocol.Transmit(radio, channel, hex);
+        int frequencyHz = plans[radio].FrequencyHz(channel);
+        var station = await ConnectAsync(ct);
+        var status = await ReadStatusAsync(station, ct);
+        if (status.Plan(radio) != plans[radio])
+            throw new InvalidOperationException($"R{radio} frequency plan changed. No transmission. Reapply set_frequency before sending.");
+        return new { reply = await station.CommandAsync(command, ct), frequencyHz };
     }
 
     private async Task<StationSession> ConnectAsync(CancellationToken ct)
@@ -136,7 +175,7 @@ internal sealed class StationTools(string? port, bool allowTx, Func<StationSessi
         {
             if (!Protocol.TryParseScan(line, out var s) || s.Sweep != 0 || s.Radio != radio || s.Channel != first + index)
                 throw new InvalidDataException("Missing or out-of-order scan sample.");
-            return new { s.Sweep, s.Radio, s.Channel, s.Rssi, s.Peak, frequencyHz = Protocol.FrequencyHz(radio, s.Channel) };
+            return new { s.Sweep, s.Radio, s.Channel, s.Rssi, s.Peak, s.FrequencyHz };
         }, ct);
         return new { samples };
     }
@@ -150,7 +189,7 @@ internal sealed class StationTools(string? port, bool allowTx, Func<StationSessi
         {
             if (!Protocol.TryParsePacket(line, out var p) || p.Channel != channel || (radio != 2 && p.Radio != radio))
                 throw new InvalidDataException("Unexpected packet record.");
-            return new { p.Radio, p.Channel, p.Rssi, p.Hex, frequencyHz = Protocol.FrequencyHz(p.Radio, channel) };
+            return new { p.Radio, p.Channel, p.Rssi, p.Hex, p.FrequencyHz };
         }, ct);
         return new { packets };
     }

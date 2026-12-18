@@ -9,7 +9,7 @@ A dual-radio RF handheld station built on the ESP32-P4, featuring a 2" touchscre
 ## Features
 
 - **ESP32-P4** — revision 1.x build with HEX-mode PSRAM at 80 MHz
-- **Dual Si4464 radios** — R0 at 433 MHz OOK and R1 at 915 MHz 2FSK, with 64 channels per band
+- **Dual Si4464 radios** — [independent frequency and channel spacing](Software/RFStation-P4/README.md#tune-each-radio), with R0 defaulting to 433 MHz OOK and R1 to 915 MHz 2FSK
 - **2.00" TFT display** — 240×320, Intel i80 (8-bit parallel), ST7789 / ILI9341 / NT35510 controller
 - **CST816 capacitive touch** — I²C touch controller
 - **microSD** — FAT mount at boot and optional CSV scan logging
@@ -113,6 +113,8 @@ Use the [desktop companion](Software/RFStation-Companion/README.md) on Windows, 
 
 Select **USB control** on the station before connecting. Only one client can use the port at a time.
 
+Choose **Home → Tuning** on the handheld, **Tune** in the companion or `set_frequency` in MCP. Either radio accepts 119–159, 177–319, 353–479 and 705–960 MHz. Use zero channel spacing for a fixed frequency. Check the board’s matching network and antenna for your band before transmitting.
+
 ### Firmware requirements
 
 - [ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/v5.5.4/esp32p4/) v5.5.4
@@ -136,6 +138,7 @@ See the [firmware guide](Software/RFStation-P4/README.md) for board revisions, p
 | Mode | Description |
 |------|-------------|
 | **Home** | Radio availability and mode selection. USB input is discarded. |
+| **Tuning** | Set the base frequency and channel spacing for each radio independently. |
 | **Scanner** | Adjustable channel range and dwell, peak hold and optional CSV logging |
 | **Send & Recv** | Raw USB bridge. Receive on one or both radios and select the transmitter. |
 | **USB control** | Text commands for scans, tagged packets, test frames and per-radio packet settings |

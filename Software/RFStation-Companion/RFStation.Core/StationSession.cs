@@ -108,7 +108,7 @@ public sealed class StationSession : IAsyncDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(command);
         if (command.Length >= 160 || command.Any(c => c is < ' ' or > '~') ||
-            command.Split(' ', 2)[0] is not ("RX" or "TX" or "SCAN" or "LOG" or "PROFILE"
+            command.Split(' ', 2)[0] is not ("RX" or "TX" or "SCAN" or "LOG" or "PROFILE" or "FREQ"
                 or Protocol.Stop or Protocol.Status or Protocol.Help))
             throw new ArgumentException("Expected one ASCII RFStation command.", nameof(command));
 

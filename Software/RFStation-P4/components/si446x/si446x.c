@@ -46,6 +46,9 @@ typedef struct si446x_dev_s {
     uint8_t payload_remaining;
     uint8_t fixed_len;
     bool profile_dirty;
+    bool frequency_dirty;
+    uint32_t carrier_hz;
+    uint8_t modulation;
 } si446x_dev_t;
 
 // Callbacks may read the FIFO and re-arm the same device synchronously.
@@ -358,6 +361,84 @@ static bool prepareRadio(si446x_dev_t *dev)
     return doAPI(dev, clear, sizeof(clear), NULL, 0) && readInterrupts(dev, status);
 }
 
+// Si4464 rev 1.4 §5.3.1. Both RFStation WDS profiles have a 30 MHz XO,
+// high-performance (x2) synthesizer and fixed -468.75 kHz RX IF.
+static uint32_t pllWord(uint32_t hz, uint8_t divider)
+{
+    return ((uint64_t)hz * divider * (1u << 19) + 30000000u) / 60000000u;
+}
+
+uint8_t Si446x_setFrequency(si446x_handle_t dev, uint32_t hz)
+{
+    uint8_t divider = Si446x_frequencyDivider(hz);
+    if (!divider || !lock(dev)) return 0;
+    if (dev->tx_pending) {
+        unlock(dev);
+        return 0;
+    }
+    if (!dev->frequency_dirty && hz == dev->carrier_hz) {
+        unlock(dev);
+        return 1;
+    }
+    if (!prepareRadio(dev)) {
+        unlock(dev);
+        return 0;
+    }
+    if (!dev->modulation) {
+        uint8_t mode;
+        if (!getProperties(dev, 0x2000, &mode, 1) || (mode != 1 && mode != 2)) {
+            unlock(dev);
+            return 0;
+        }
+        dev->modulation = mode;  // OOK or 20 kHz deviation 2FSK
+    }
+    uint8_t band = divider == 24 ? 5 : divider == 16 ? 4 :
+                   divider == 12 ? 3 : divider == 8 ? 2 : 0;
+    // PRO2 modem calculator gain/limiter words for our 10 ksym/s WDS filters.
+    // The estimator scale depends on PLL resolution. Preserve the R1 gain flag
+    // and leave AFC feedback off on both radios. BAND 1 (/6) is unsupported.
+    static const uint16_t afc[2][6][2] = {
+        { [0] = {0x002c, 0x0ceb}, [2] = {0x0057, 0x0d11}, [3] = {0x0083, 0x0d04},
+          [4] = {0x00af, 0x0cfe}, [5] = {0x0106, 0x0d04} },
+        { [0] = {0x800f, 0x16fe}, [2] = {0x801d, 0x17c9}, [3] = {0x802c, 0x1783},
+          [4] = {0x803a, 0x17c9}, [5] = {0x8057, 0x17c9} },
+    };
+    const uint16_t *scale = afc[dev->modulation - 1][band];
+    const uint8_t estimator[] = { scale[0] >> 8, scale[0], scale[1] >> 8, scale[1] };
+    uint32_t word = pllWord(hz, divider);
+    // The fractional term must be in [1,2), including at integer boundaries.
+    uint32_t fraction = 0x80000u | (word & 0x7ffffu);
+    const uint8_t synth[] = {
+        (word >> 19) - 1, fraction >> 16, fraction >> 8, fraction,
+        0, 0, 0x20, (uint8_t)(-(divider / 4))
+    };
+    uint32_t if_word = (0x40000u - 4096u * divider) & 0x3ffffu;
+    uint32_t dev_word = dev->modulation == 2 ? pllWord(20000, divider) : 0;
+    const uint8_t rx_if[] = { if_word >> 16, if_word >> 8, if_word };
+    const uint8_t deviation[] = { dev_word >> 16, dev_word >> 8, dev_word };
+    // Write each channel as an absolute carrier. This avoids accumulated
+    // channel-step rounding error and handles crossing a divider boundary.
+    uint8_t status[8], verify[sizeof(synth)], clk, read_if[sizeof(rx_if)], read_dev[sizeof(deviation)];
+    bool change_band = dev->frequency_dirty || Si446x_frequencyDivider(dev->carrier_hz) != divider;
+    bool ok = (!change_band ||
+               (setProperty(dev, 0x2051, 0x08 | band) &&
+                setProperties(dev, 0x201b, rx_if, sizeof(rx_if)) &&
+                setProperties(dev, 0x200a, deviation, sizeof(deviation)) &&
+                setProperties(dev, 0x202e, estimator, sizeof(estimator)) &&
+                getProperties(dev, 0x201b, read_if, sizeof(read_if)) &&
+                getProperties(dev, 0x200a, read_dev, sizeof(read_dev)) &&
+                !memcmp(read_if, rx_if, sizeof(rx_if)) &&
+                !memcmp(read_dev, deviation, sizeof(deviation)))) &&
+              setProperties(dev, 0x4000, synth, sizeof(synth)) &&
+              getProperties(dev, 0x4000, verify, sizeof(verify)) &&
+              getProperties(dev, 0x2051, &clk, 1) && readInterrupts(dev, status) &&
+              !memcmp(verify, synth, sizeof(synth)) && clk == (0x08 | band);
+    dev->frequency_dirty = !ok;
+    if (ok) dev->carrier_hz = hz;
+    unlock(dev);
+    return ok;
+}
+
 uint8_t Si446x_setPacketProfile(si446x_handle_t dev, uint8_t fixed_len, uint16_t sync_word)
 {
     if (fixed_len > SI446X_MAX_PACKET_LEN || !lock(dev)) return 0;
@@ -421,7 +502,8 @@ uint8_t Si446x_TX(si446x_handle_t dev, const void *packet, uint8_t len,
     if (!packet || !len || len > SI446X_MAX_PACKET_LEN ||
         (onTxFinish != SI446X_STATE_RX && onTxFinish != SI446X_STATE_READY &&
          onTxFinish != SI446X_STATE_SLEEP) || !lock(dev)) return 0;
-    if (dev->profile_dirty || (dev->fixed_len && dev->fixed_len != len) || !prepareRadio(dev)) {
+    if (dev->frequency_dirty || (dev->carrier_hz && channel) || dev->profile_dirty ||
+        (dev->fixed_len && dev->fixed_len != len) || !prepareRadio(dev)) {
         unlock(dev);
         return 0;
     }
@@ -455,7 +537,8 @@ uint8_t Si446x_RX(si446x_handle_t dev, uint8_t channel)
         SI446X_CMD_START_RX, channel, 0, 0, 0, SI446X_STATE_NOCHANGE,
         IDLE_STATE, SI446X_STATE_SLEEP
     };
-    bool ok = !dev->profile_dirty && prepareRadio(dev) && doAPI(dev, start, sizeof(start), NULL, 0);
+    bool ok = !dev->frequency_dirty && !(dev->carrier_hz && channel) &&
+              !dev->profile_dirty && prepareRadio(dev) && doAPI(dev, start, sizeof(start), NULL, 0);
     unlock(dev);
     return ok;
 }

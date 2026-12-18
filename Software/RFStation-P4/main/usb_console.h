@@ -13,6 +13,7 @@ typedef enum {
     USB_CMD_TX,
     USB_CMD_PROFILE,
     USB_CMD_LOG,
+    USB_CMD_FREQ,
 } usb_command_type_t;
 
 typedef struct {
@@ -23,6 +24,7 @@ typedef struct {
     uint8_t fixed_len;   // 0 selects variable-length packets.
     uint8_t len, data[63];
     uint16_t dwell_ms, sync_word;
+    uint32_t base_hz, step_hz; // Channel 0 and channel spacing. Zero spacing fixes the frequency.
     bool hold, enabled;
 } usb_command_t;
 

@@ -31,7 +31,8 @@
             <StackPanel x:Name="Inputs" Margin="18,20,18,14" Spacing="15">
               <TextBlock Classes="title" Text="Radio controls"/>
               <Border Background="#0B1522" CornerRadius="8" Padding="3">
-                <UniformGrid Columns="4">
+                <UniformGrid Columns="5">
+                  <RadioButton x:Name="TuneMode" Classes="mode" GroupName="Mode" Content="Tune"/>
                   <RadioButton x:Name="ScanMode" Classes="mode" GroupName="Mode" Content="Scan" IsChecked="True"/>
                   <RadioButton x:Name="RxMode" Classes="mode" GroupName="Mode" Content="RX"/>
                   <RadioButton x:Name="TxMode" Classes="mode" GroupName="Mode" Content="TX"/>
@@ -41,10 +42,30 @@
               <StackPanel Spacing="6">
                 <TextBlock Classes="caption" Text="Radio"/>
                 <ComboBox x:Name="Radio" SelectedIndex="0">
-                  <ComboBoxItem Content="R0   ·   433 MHz   ·   OOK"/>
-                  <ComboBoxItem Content="R1   ·   915 MHz   ·   2FSK"/>
+                  <ComboBoxItem Content="R0   ·   OOK"/>
+                  <ComboBoxItem Content="R1   ·   2FSK"/>
                   <ComboBoxItem x:Name="Both" Content="Both receivers" IsVisible="False"/>
                 </ComboBox>
+                <TextBlock Classes="caption" x:Name="PlanSummary"/>
+              </StackPanel>
+              <StackPanel x:Name="FrequencyOptions" Spacing="14" IsVisible="False">
+                <StackPanel Spacing="6">
+                  <TextBlock Classes="caption" Text="Channel 0 (MHz)"/>
+                  <TextBox x:Name="BaseMHz" Watermark="433.920000"/>
+                  <TextBlock Classes="caption" Text="119–159, 177–319, 353–479 or 705–960 MHz"/>
+                </StackPanel>
+                <StackPanel Spacing="6">
+                  <TextBlock Classes="caption" Text="Channel step (Hz)"/>
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <TextBox x:Name="StepHz" Watermark="250000"/>
+                    <Button Grid.Column="1" Click="FixedClick" Content="Fixed"/>
+                  </Grid>
+                  <TextBlock Classes="caption" Text="Use channel 0 for the frequency above. Fixed sets the step to 0 Hz."/>
+                </StackPanel>
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                  <TextBlock Classes="caption" VerticalAlignment="Center" Text="USB session only"/>
+                  <Button Grid.Column="1" Classes="compact" Click="DefaultsClick" Content="Load defaults"/>
+                </Grid>
               </StackPanel>
               <StackPanel x:Name="ScanOptions" Spacing="14">
                 <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
@@ -132,7 +153,7 @@
             </Grid>
             <Grid Grid.Row="3" ColumnDefinitions="*,Auto" Margin="0,0,0,3">
               <TextBlock x:Name="SweepLabel" Classes="caption" Text="0 samples"/>
-              <TextBlock Grid.Column="1" Classes="caption" Text="Select a point to set the packet channel"/>
+              <TextBlock Grid.Column="1" Classes="caption" x:Name="PlotHint" Text="Select a point to set the packet channel"/>
             </Grid>
           </Grid>
         </Border>
@@ -144,7 +165,7 @@
               <Button Grid.Column="2" x:Name="Clear" Classes="compact" Content="Clear" Click="ClearClick" IsEnabled="False"/>
               <Button Grid.Column="3" Classes="compact" x:Name="ExportPackets" Click="ExportClick" Content="Export CSV" IsEnabled="False"/>
             </Grid>
-            <Grid Grid.Row="1" ColumnDefinitions="102,70,46,80,64,*" Margin="8,0">
+            <Grid Grid.Row="1" ColumnDefinitions="102,70,46,98,64,*" Margin="8,0">
               <TextBlock Classes="tag" Text="LOCAL TIME"/>
               <TextBlock Grid.Column="1" Classes="tag" Text="RADIO"/>
               <TextBlock Grid.Column="2" Classes="tag" Text="CH"/>
@@ -166,7 +187,7 @@
                 </ListBox.Styles>
                 <ListBox.ItemTemplate>
                   <DataTemplate x:DataType="core:PacketRow" x:CompileBindings="True">
-                    <Grid ColumnDefinitions="102,70,46,80,64,*">
+                    <Grid ColumnDefinitions="102,70,46,98,64,*">
                       <TextBlock Text="{Binding Time}" Foreground="#9CAFCA"/>
                       <TextBlock Grid.Column="1" Text="{Binding Label}" Foreground="#64DDD3" FontWeight="SemiBold"/>
                       <TextBlock Grid.Column="2" Text="{Binding Channel}"/>

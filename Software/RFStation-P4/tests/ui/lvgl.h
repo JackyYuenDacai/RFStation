@@ -21,7 +21,8 @@ struct mock_object {
     void *user_data;
     char text[128];
     unsigned controls[3], state;
-    int value;
+    int value, maximum;
+    const char *const *map;
 };
 
 enum {
@@ -32,6 +33,7 @@ enum {
 #define LV_CHART_POINT_NONE INT32_MAX
 #define LV_SYMBOL_UP ""
 #define LV_SYMBOL_DOWN ""
+#define LV_SYMBOL_BACKSPACE "<"
 
 static lv_obj_t screen, nodes[64], *matrices[2];
 static size_t node_count, matrix_count;
@@ -51,6 +53,15 @@ static lv_obj_t *lv_btnmatrix_create(lv_obj_t *parent)
 {
     assert(matrix_count < 2);
     return matrices[matrix_count++] = lv_obj_create(parent);
+}
+
+static const char *lv_btnmatrix_get_btn_text(lv_obj_t *keys, unsigned id)
+{
+    for (size_t i = 0; keys->map[i][0]; ++i) {
+        if (strcmp(keys->map[i], "\n") && id-- == 0) return keys->map[i];
+    }
+    assert(!"Unknown keypad button");
+    return NULL;
 }
 
 static void lv_chart_set_all_value(lv_obj_t *obj, lv_chart_series_t *s, int32_t value)
@@ -99,6 +110,7 @@ static void lv_chart_set_all_value(lv_obj_t *obj, lv_chart_series_t *s, int32_t 
 #define lv_obj_set_style_line_width(...) ((void)0)
 #define lv_obj_set_style_pad_all(...) ((void)0)
 #define lv_obj_set_style_pad_column(...) ((void)0)
+#define lv_obj_set_style_pad_row(...) ((void)0)
 #define lv_obj_set_style_radius(...) ((void)0)
 #define lv_obj_set_style_shadow_color(...) ((void)0)
 #define lv_obj_set_style_shadow_opa(...) ((void)0)
@@ -111,8 +123,10 @@ static void lv_chart_set_all_value(lv_obj_t *obj, lv_chart_series_t *s, int32_t 
 #define lv_obj_set_scrollbar_mode(...) ((void)0)
 #define lv_label_set_long_mode(...) ((void)0)
 #define lv_bar_set_range(...) ((void)0)
-#define lv_slider_set_range(...) ((void)0)
-#define lv_btnmatrix_set_map(...) ((void)0)
+#define lv_slider_set_range(o, min, max) (assert((max) > (min)), (o)->maximum = (max))
+#define lv_btnmatrix_set_map(o, m) ((o)->map = (m))
+#define lv_btnmatrix_set_btn_ctrl_all(...) ((void)0)
+#define lv_btnmatrix_set_btn_width(...) ((void)0)
 #define lv_btnmatrix_set_one_checked(...) ((void)0)
 #define lv_chart_refresh(...) ((void)0)
 #define lv_chart_set_div_line_count(...) ((void)0)

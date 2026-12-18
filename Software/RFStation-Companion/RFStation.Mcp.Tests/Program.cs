@@ -98,7 +98,7 @@ static async Task Scenario(params string[] options)
         bool allowTx = options.Contains("--allow-tx");
         var tools = (await Request("tools/list"))["result"]!["tools"]!.AsArray()
             .Select(tool => tool!["name"]!.GetValue<string>()).ToHashSet();
-        Check(tools.IsSupersetOf(["list_ports", "status", "scan", "receive", "set_profile", "set_logging", "disconnect"]));
+        Check(tools.IsSupersetOf(["list_ports", "status", "scan", "receive", "set_frequency", "set_profile", "set_logging", "disconnect"]));
         Check(tools.Contains("transmit") == allowTx);
         Check((string?)(await Tool("list_ports"))["ports"]![0] == "TEST");
         Check((int?)(await Call("unknown"))["error"]!["code"] == -32602);
@@ -107,17 +107,46 @@ static async Task Scenario(params string[] options)
         Check((bool?)(await Call("set_logging", new { enabled = "true" }))["result"]!["isError"] == true);
         Check((bool?)(await Call("receive", new { radio = 0, channel = 3, timeoutMs = 50, maxFrames = 65 }))
             ["result"]!["isError"] == true);
+        foreach (var invalid in new object[]
+        {
+            new { radio = 2, baseHz = 433_920_000, stepHz = 0 },
+            new { radio = 1, baseHz = 169_000_000, stepHz = 0 },
+            new { radio = 0, baseHz = 433_920_000, stepHz = 841_000_001 },
+            new { radio = 0, baseHz = "433920000", stepHz = 0 }
+        })
+            Check((bool?)(await Call("set_frequency", invalid))["result"]!["isError"] == true);
         var tx = new { radio = 1, channel = 9, hex = "AAFF" };
+        var fixedRadio = new { radio = 1, baseHz = 433_920_000, stepHz = 0 };
         if (!allowTx)
             Check((int?)(await Call("transmit", tx))["error"]!["code"] == -32602);
         if (options.Length == 0)
             Check((bool?)(await Call("status"))["result"]!["isError"] == true);
 
+        if (options.Length > 0 && !allowTx)
+        {
+            // The fake acknowledges this command but deliberately keeps the old frequency.
+            var failed = await Call("set_frequency", new { radio = 0, baseHz = 315_000_000, stepHz = 0 });
+            Check((bool?)failed["result"]!["isError"] == true);
+            var tuned = await Tool("set_frequency", new { radio = 0, baseHz = 315_075_000, stepHz = 12_500 });
+            Check((int?)tuned["radio"] == 0 && (int?)tuned["baseHz"] == 315_075_000 && (int?)tuned["stepHz"] == 12_500);
+            Check((string?)(await Tool("set_frequency", fixedRadio))["reply"] == "OK");
+            var status = await Tool("status");
+            Check((int?)status["f0"]!["baseHz"] == 315_075_000 && (int?)status["f0"]!["stepHz"] == 12_500);
+            Check((int?)status["f1"]!["baseHz"] == 433_920_000 && (int?)status["f1"]!["stepHz"] == 0);
+            var scan = (await Tool("scan", new { radio = 0, first = 2, last = 3, dwellMs = 5 }))["samples"]!.AsArray();
+            Check((int?)scan[0]!["frequencyHz"] == 315_100_000 && (int?)scan[1]!["frequencyHz"] == 315_112_500);
+            var rx = await Tool("receive", new { radio = 2, channel = 2, timeoutMs = 3000, maxFrames = 2 });
+            var packets = rx["packets"]!.AsArray();
+            Check((int?)packets[0]!["frequencyHz"] == 315_100_000 && (int?)packets[1]!["frequencyHz"] == 433_920_000);
+        }
+
         if (allowTx)
         {
             Check((bool?)(await Call("transmit", new { radio = 1, channel = 9, hex = "FF\nTX 1 9 FF" }))
                 ["result"]!["isError"] == true);
-            Check((bool?)(await Tool("status"))["radio0"] == true);
+            var legacy = await Tool("status");
+            Check((bool?)legacy["radio0"] == true && (int?)legacy["f0"]!["baseHz"] == 433_000_000 &&
+                (int?)legacy["f1"]!["baseHz"] == 915_000_000);
             var scan = (await Tool("scan", new { radio = 0, first = 4, last = 5, dwellMs = 5 }))["samples"]!.AsArray();
             Check(scan.Count == 2 && (int?)scan[0]!["frequencyHz"] == 434_000_000 && (int?)scan[1]!["rssi"] == -74);
             Check((bool?)(await Call("scan", new { radio = 0, first = 0, last = 1, dwellMs = 5 }))
@@ -130,7 +159,9 @@ static async Task Scenario(params string[] options)
             Check(empty["packets"]!.AsArray().Count == 0);
             Check((string?)(await Tool("set_profile", new { radio = 1, fixedLength = 2, syncHex = "B42B" }))["reply"] == "OK");
             Check((string?)(await Tool("set_logging", new { enabled = true }))["reply"] == "OK");
-            Check((string?)(await Tool("transmit", tx))["reply"] == "SENT");
+            await Tool("set_frequency", fixedRadio);
+            var sent = await Tool("transmit", tx);
+            Check((string?)sent["reply"] == "SENT" && (int?)sent["frequencyHz"] == 433_920_000);
 
             // Wait for the fake to acknowledge RX before canceling the pending capture.
             int requestId = ++nextId;
@@ -162,6 +193,12 @@ static async Task Scenario(params string[] options)
             var lost = (await Call("receive", new { radio = 1, channel = 8, timeoutMs = 3000, maxFrames = 1 }))["result"]!;
             Check((bool?)lost["isError"] == true &&
                 (string?)lost["content"]![0]!["text"] == "RFStation left USB control.");
+            // Reopening creates a new fake with factory defaults. Never send at the fallback frequency.
+            var refused = (await Call("transmit", tx))["result"]!;
+            Check((bool?)refused["isError"] == true &&
+                refused["content"]![0]!["text"]!.GetValue<string>().Contains("set_frequency"));
+            await Tool("set_frequency", fixedRadio);
+            Check((int?)(await Tool("transmit", tx))["frequencyHz"] == 433_920_000);
             Check((bool?)(await Tool("disconnect"))["disconnected"] == true);
         }
 
@@ -169,10 +206,15 @@ static async Task Scenario(params string[] options)
         await child.WaitForExitAsync().WaitAsync(deadline);
         await reader;
         Check(child.ExitCode == 0 && await child.StandardOutput.ReadLineAsync() is null);
-        if (!allowTx) Check(trace.Count == 0);
+        if (options.Length == 0) Check(trace.Count == 0);
+        else if (!allowTx) Check(trace.SequenceEqual(["OPEN TEST", "FREQ 0 315000000 0", "STATUS",
+            "FREQ 0 315075000 12500", "STATUS", "FREQ 1 433920000 0", "STATUS", "STATUS",
+            "SCAN 0 2 3 5 0", "STOP", "RX 2 2", "STOP"]));
         else Check(trace.SequenceEqual(["OPEN TEST", "STATUS", "SCAN 0 4 5 5 0", "STOP",
-            "SCAN 0 0 1 5 0", "STOP", "RX 2 9", "STOP", "RX 0 0", "STOP", "PROFILE 1 2 B42B", "LOG 1", "TX 1 9 AAFF",
-            "RX 1 7", "listening", "STOP", "STATUS", "RX 1 8"]));
+            "SCAN 0 0 1 5 0", "STOP", "RX 2 9", "STOP", "RX 0 0", "STOP", "PROFILE 1 2 B42B", "LOG 1",
+            "FREQ 1 433920000 0", "STATUS", "STATUS", "TX 1 9 AAFF",
+            "RX 1 7", "listening", "STOP", "STATUS", "RX 1 8",
+            "OPEN TEST", "STATUS", "FREQ 1 433920000 0", "STATUS", "STATUS", "TX 1 9 AAFF"]));
     }
     finally
     {
@@ -185,6 +227,7 @@ sealed class FakePort : IStationPort
     private string? reply;
     private bool notify;
     private bool holdStop;
+    private string? f0, f1;
 
     public void Open(string name)
     {
@@ -205,9 +248,15 @@ sealed class FakePort : IStationPort
             release.Connect(3000);
             if (release.ReadByte() != 1) throw new IOException("Test ended before STOP acknowledgement.");
         }
+        if (command == "FREQ 0 315075000 12500") f0 = "315075000/12500";
+        if (command == "FREQ 1 433920000 0") f1 = "433920000/0";
         reply = command switch
         {
-            "STATUS" => "R0=1 R1=1 MODE=IDLE TX=0 RX=0 DROP=0 SD=1 LOG=0 MISSED=0 P0=0/B42B P1=0/B42B",
+            "STATUS" => "R0=1 R1=1 MODE=IDLE TX=0 RX=0 DROP=0 SD=1 LOG=0 MISSED=0 P0=0/B42B P1=0/B42B" +
+                (f0 is null && f1 is null ? "" : $" F0={f0 ?? "433000000/250000"} F1={f1 ?? "915000000/250000"}"),
+            "FREQ 0 315000000 0" or "FREQ 0 315075000 12500" or "FREQ 1 433920000 0" => "OK",
+            "SCAN 0 2 3 5 0" => "OK\r\nSCAN 0 0 2 -71 -71 315100000\r\nSCAN 0 0 3 -84 -84 315112500",
+            "RX 2 2" => "OK\r\nRX 0 2 -65 AB 315100000\r\nRX 1 2 -71 CD 433920000",
             "SCAN 0 4 5 5 0" => "OK\r\nSCAN 0 0 4 -70 -70\r\nSCAN 0 0 5 -74 -74",
             "SCAN 0 0 1 5 0" => "OK\r\nSCAN 0 0 1 -71 -71",
             "RX 2 9" => "OK\r\nRX 1 9 -60 FF00",

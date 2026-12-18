@@ -68,6 +68,8 @@ class ClientTests(unittest.TestCase):
         peer = Peer(b"RFSTAT", b"ION READY\r\n", READY, b"R0=1 R1=0 MODE=IDLE\r\n")
         self.assertEqual(run(peer, "status"), "R0=1 R1=0 MODE=IDLE\n")
         self.assertEqual(peer.writes, [b"STATUS\n"])
+        status = "R0=1 R1=1 MODE=IDLE F0=433000000/250000 F1=915000000/250000"
+        self.assertEqual(run(Peer(READY, (status + "\r\n").encode()), "status"), status + "\n")
 
     def test_scan(self):
         peer = Peer(READY, OK, b"SCAN 0 1 2 -66 -66\r\n", b"SCAN 1 1 2 -32768 -66\r\n")
@@ -83,6 +85,64 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(run(peer, "rx --radio both --channel 0 --count 2"),
                          "RX 1 0 -97 AABB\nRX 0 0 -61 00\n")
         self.assertEqual(peer.writes, [b"RX 2 0\n", b"STOP\n"])
+
+    def test_custom_scan(self):
+        peer = Peer(READY, READY, OK, OK, b"SCAN 0 1 0 -82 -82 433920000\n",
+                    b"SCAN 0 1 1 -73 -73 433932500\n")
+        data = run(peer, "scan --radio 1 --freq 1 433920000 12500 --last 1")
+        self.assertEqual(data.splitlines()[1:], [
+            "0,1,0,433920000,-82,-82", "0,1,1,433932500,-73,-73",
+        ])
+        self.assertEqual(peer.writes, [b"FREQ 1 433920000 12500\n", b"SCAN 1 0 1 80 0\n", b"STOP\n"])
+
+    def test_fixed_frequency_scan(self):
+        peer = Peer(READY, OK, OK, b"SCAN 0 0 0 -90 -90 960000000\n")
+        data = run(peer, "scan --freq 0 960000000 0")
+        self.assertEqual(data.splitlines()[1:], ["0,0,0,960000000,-90,-90"])
+        self.assertEqual(peer.writes, [b"FREQ 0 960000000 0\n", b"SCAN 0 0 0 80 0\n", b"STOP\n"])
+
+    def test_custom_dual_rx(self):
+        peer = Peer(READY, OK, OK, OK, b"RX 1 0 -80 22 868300000\n", b"RX 0 0 -60 11 433920000\n")
+        data = run(peer, "rx --radio both --freq 0 433920000 0 --freq 1 868300000 0 --count 2")
+        self.assertEqual(data, "RX 1 0 -80 22 868300000\nRX 0 0 -60 11 433920000\n")
+        self.assertEqual(peer.writes, [b"FREQ 0 433920000 0\n", b"FREQ 1 868300000 0\n",
+                                       b"RX 2 0\n", b"STOP\n"])
+        # A non-default radio includes a frequency while the default peer omits it.
+        peer = Peer(READY, OK, OK, b"RX 1 2 -90 AB\n", b"RX 0 2 -70 00 915500000\n")
+        data = run(peer, "rx --freq 0 915500000 0 --channel 2 --count 2")
+        self.assertEqual(data, "RX 1 2 -90 AB\nRX 0 2 -70 00 915500000\n")
+
+    def test_frequency_confirmation(self):
+        peer = Peer(READY, OK, b"ERR FREQUENCY\n")
+        with self.assertRaisesRegex(ValueError, "ERR FREQUENCY"):
+            run(peer, "rx --freq 0 119000000 0 --freq 1 960000000 0")
+        self.assertEqual(peer.writes, [b"FREQ 0 119000000 0\n", b"FREQ 1 960000000 0\n"])
+        for command, record in (("scan --last 0", b"SCAN 0 0 0 -82 -82\n"),
+                                ("scan --last 0", b"SCAN 0 0 0 -82 -82 433920001\n"),
+                                ("rx --count 1", b"RX 0 0 -70 11 433000000\n")):
+            peer = Peer(READY, OK, OK, record)
+            with self.assertRaisesRegex(ValueError, "frequency"):
+                run(peer, command + " --freq 0 433920000 0")
+            self.assertEqual(peer.writes[-1], b"STOP\n")
+
+    def test_frequency_bounds(self):
+        for hz in (119000000, 159000000, 177000000, 319000000,
+                   353000000, 479000000, 705000000, 960000000):
+            peer = Peer(READY, OK, OK, f"RX 0 0 -70 AB {hz}\n".encode())
+            self.assertEqual(run(peer, f"rx --freq 0 {hz} 0 --count 1"), f"RX 0 0 -70 AB {hz}\n")
+        for command in ("rx --freq 0 118999999 1", "rx --freq 0 159000001 1",
+                        "rx --freq 1 350000000 1", "rx --freq 1 525000000 1",
+                        "rx --freq 1 960000001 0", "rx --freq 0 119000000 841000001",
+                        "rx --freq 0 433000000 -1", "rx --freq 0 960000000 1 --channel 1",
+                        "scan --freq 1 433920000 0", "rx --radio 0 --freq 1 433920000 0",
+                        "rx --freq 1 433920000 0 --freq 1 868300000 0",
+                        # Both endpoints are valid but the middle channel falls in a gap.
+                        "scan --freq 0 159000000 9000000 --last 2"):
+            peer = Peer()
+            with self.subTest(command=command), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                run(peer, command)
+            self.assertEqual(peer.writes, [])
 
     def test_cleanup(self):
         for record, error in ((b"ERR RADIO\r\n", ValueError),
